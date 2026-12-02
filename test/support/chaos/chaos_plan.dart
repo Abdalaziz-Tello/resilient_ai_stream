@@ -237,6 +237,16 @@ final class ChaosPlan {
     );
   }
 
+  /// Builds a hand-written plan with [faults], for a test that needs one
+  /// exact scenario rather than a seeded one.
+  factory ChaosPlan.custom({
+    required int tokenCount,
+    required List<ConnectionFault> faults,
+    int seed = 0,
+  }) =>
+      ChaosPlan._(FaultProfile.boundarySplits, seed, tokenCount, faults,
+          List.filled(faults.length + 1, 0), 30, 0);
+
   /// The scenario family.
   final FaultProfile profile;
 
