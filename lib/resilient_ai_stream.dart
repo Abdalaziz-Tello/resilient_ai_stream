@@ -9,6 +9,7 @@ export 'src/domain/contracts/retry_policy.dart';
 
 // Domain Entities (Immutable Value Objects)
 export 'src/domain/entities/ai_stream_messages.dart';
+export 'src/domain/entities/ai_stream_metrics.dart';
 export 'src/domain/entities/ai_stream_request.dart';
 export 'src/domain/entities/stream_recovery.dart';
 export 'src/domain/entities/ai_stream_snapshot.dart';

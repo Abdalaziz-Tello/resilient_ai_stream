@@ -35,6 +35,10 @@ final class ConnectionRecord {
   /// Bytes actually handed to the client.
   int bytesDelivered = 0;
 
+  /// For each chunk handed to the client: the byte offset just after it, and
+  /// the fake time it was delivered. Ground truth for timing metrics.
+  final List<({int endOffset, Duration at})> deliveries = [];
+
   /// Whether a subscription to this connection is still alive.
   bool get isSubscriptionAlive =>
       isListened && !isCancelled && !isClosedByServer;
@@ -50,8 +54,11 @@ final class ConnectionRecord {
 final class ChaosTransport implements AiStreamTransport {
   /// Creates a transport for [plan]; [openTimeout] must match the client's,
   /// so that [OpenPastDeadline] really outlasts it.
-  ChaosTransport(this.plan, {required this.openTimeout})
+  ChaosTransport(this.plan, {required this.openTimeout, required this.now})
       : _server = ScriptedServer(plan);
+
+  /// Reads the fake clock, to timestamp each delivered chunk.
+  final Duration Function() now;
 
   /// The scenario being served.
   final ChaosPlan plan;
@@ -159,6 +166,7 @@ final class ChaosTransport implements AiStreamTransport {
         if (record.isCancelled) return;
         controller.add(bytes);
         record.bytesDelivered += bytes.length;
+        record.deliveries.add((endOffset: record.bytesDelivered, at: now()));
         deliverNext();
       });
     }

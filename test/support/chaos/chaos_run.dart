@@ -41,6 +41,12 @@ final class ChaosRun {
 
   /// Whether `dispose()` completed.
   bool isDisposed = false;
+
+  /// The fake time at which each entry of [states] arrived.
+  final List<Duration> stateTimes = [];
+
+  /// Every measurement delivered to `onMetrics` (a correct run has one).
+  final List<AiStreamMetrics> metrics = [];
 }
 
 /// Runs [plan] through a [ResilientAiStreamClient] under [mode] with
@@ -52,13 +58,15 @@ Future<ChaosRun> runChaos(
   ChaosPlan plan,
   StreamRecovery mode, {
   required int maxRetries,
+  bool isMeasured = false,
   int? interruptAfterStates,
   void Function(
           ChaosRun run, void Function() cancel, ResilientAiStreamClient client)?
       interrupt,
 }) async {
   final time = FakeTime();
-  final transport = ChaosTransport(plan, openTimeout: chaosOpenTimeout);
+  final transport = ChaosTransport(plan,
+      openTimeout: chaosOpenTimeout, now: () => time.elapsed);
   final run = ChaosRun._(plan, mode, time, transport);
   late final ResilientAiStreamClient client;
   time.run(() {
@@ -69,6 +77,8 @@ Future<ChaosRun> runChaos(
       retryPolicy: ExponentialBackoffPolicy(maxRetries: maxRetries),
       openTimeout: chaosOpenTimeout,
       idleTimeout: chaosIdleTimeout,
+      onMetrics: isMeasured ? run.metrics.add : null,
+      metricsClock: () => time.elapsed.inMicroseconds,
     );
     late final void Function() cancel;
     final subscription = client
@@ -76,6 +86,7 @@ Future<ChaosRun> runChaos(
         .listen(
       (state) {
         run.states.add(state);
+        run.stateTimes.add(time.elapsed);
         if (run.states.length == interruptAfterStates) {
           interrupt?.call(run, cancel, client);
         }
@@ -190,4 +201,109 @@ String _summarize(String text) {
       .map((m) => '${m.group(1)}.${int.parse(m.group(2)!)}')
       .join(' ');
   return '[$ids] (${text.length} chars)';
+}
+
+/// Returns every way [run]'s single `AiStreamMetrics` differs from what the
+/// injected faults imply, or an empty list.
+///
+/// Counts come from the oracle's [ChaosExpectation.tally]; byte counts and
+/// times come from the fake transport, which recorded every chunk it
+/// delivered and the fake time it did so.
+List<String> metricsViolations(ChaosRun run, ChaosExpectation expected) {
+  if (run.metrics.length != 1) {
+    return ['metrics delivered ${run.metrics.length} times, expected once'];
+  }
+  final m = run.metrics.single;
+  final tally = expected.tally;
+  final connections = run.transport.connections;
+  final problems = <String>[];
+  void check(bool holds, String problem) {
+    if (!holds) problems.add('metrics: $problem');
+  }
+
+  final isCompleted = expected.end == ExpectedEnd.completed;
+  check(
+      m.outcome ==
+          (isCompleted ? AiStreamOutcome.completed : AiStreamOutcome.failed),
+      'outcome ${m.outcome.name}, expected ${expected.end.name}');
+  check(
+      isCompleted
+          ? m.failure == null
+          : m.failure != null && failureMatches(m.failure!, expected.end),
+      'failure ${m.failure.runtimeType}, expected ${expected.end.name}');
+  check(m.retryCount == tally.retriedEnds.length,
+      'retryCount ${m.retryCount}, injected ${tally.retriedEnds.length}');
+  for (var i = 0;
+      i < m.retriedFailures.length && i < tally.retriedEnds.length;
+      i++) {
+    check(
+        failureMatches(m.retriedFailures[i], tally.retriedEnds[i]),
+        'retry $i caused by ${m.retriedFailures[i].runtimeType}, injected '
+        '${tally.retriedEnds[i].name}');
+  }
+  check(m.textDeltaCount == tally.textDeltas,
+      'textDeltaCount ${m.textDeltaCount}, expected ${tally.textDeltas}');
+  check(
+      m.replayedFramesSkipped == tally.replaysSkipped,
+      'replayedFramesSkipped ${m.replayedFramesSkipped}, '
+      'expected ${tally.replaysSkipped}');
+  check(
+      m.framesAppliedAfterReconnect == tally.framesAppliedAfterReconnect,
+      'framesAppliedAfterReconnect ${m.framesAppliedAfterReconnect}, '
+      'expected ${tally.framesAppliedAfterReconnect}');
+
+  final bytes = connections.fold<int>(0, (sum, c) => sum + c.bytesDelivered);
+  final bytesLater =
+      connections.skip(1).fold<int>(0, (sum, c) => sum + c.bytesDelivered);
+  check(m.bytesReceived == bytes,
+      'bytesReceived ${m.bytesReceived}, delivered $bytes');
+  check(m.bytesAfterReconnect == bytesLater,
+      'bytesAfterReconnect ${m.bytesAfterReconnect}, delivered $bytesLater');
+
+  final arrivals = [
+    for (final a in tally.tokenArrivals)
+      connections[a.attempt]
+          .deliveries
+          .firstWhere((d) => d.endOffset >= a.endOffset)
+          .at,
+  ];
+  check(
+      m.timeToFirstToken == (arrivals.isEmpty ? null : arrivals.first),
+      'timeToFirstToken ${m.timeToFirstToken}, first token arrived '
+      '${arrivals.isEmpty ? null : arrivals.first}');
+  if (arrivals.length >= 2) {
+    var maxGap = Duration.zero;
+    for (var i = 1; i < arrivals.length; i++) {
+      final gap = arrivals[i] - arrivals[i - 1];
+      if (gap > maxGap) maxGap = gap;
+    }
+    final meanMicros = (arrivals.last - arrivals.first).inMicroseconds ~/
+        (arrivals.length - 1);
+    check(
+        m.maxTokenGap == maxGap,
+        'maxTokenGap ${m.maxTokenGap}, '
+        'actual $maxGap');
+    check(m.meanTokenGap == Duration(microseconds: meanMicros),
+        'meanTokenGap ${m.meanTokenGap}, actual ${meanMicros}us');
+  } else {
+    check(m.maxTokenGap == null && m.meanTokenGap == null,
+        'gaps reported with fewer than two tokens');
+  }
+  check(
+      m.totalDuration == run.stateTimes.last,
+      'totalDuration ${m.totalDuration}, terminal state at '
+      '${run.stateTimes.last}');
+
+  final usage = run.states.last.snapshot.usage;
+  check(
+      m.usage?.inputTokens == usage?.inputTokens &&
+          m.usage?.outputTokens == usage?.outputTokens,
+      'usage ${m.usage}, stream reported $usage');
+  if (isCompleted) {
+    check(
+        m.usage?.outputTokens == run.plan.tokenCount,
+        'usage.outputTokens ${m.usage?.outputTokens}, server reported '
+        '${run.plan.tokenCount}');
+  }
+  return problems;
 }
