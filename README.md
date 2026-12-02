@@ -24,6 +24,77 @@ and in the browser.
   `resume`.
 - **Zero dependencies.** Only the Dart SDK; works with `dart:io` and `fetch`.
 
+## Behaviour on bad networks: the evidence
+
+The package recovers mid-stream and publishes the evidence: no lost token, no
+duplicate, under the fault profiles below. "Recovers" means one of two
+different things, and they hold under different conditions
+([details](doc/recovery-semantics.md)):
+
+- **Preserve and report, with any provider.** Every event that fully arrived
+  is kept, an interruption ends in `AiStreamFailed` with a typed failure, and
+  nothing is duplicated or corrupted, including across UTF-8 and SSE chunk
+  boundaries.
+- **Resume the same generation, only with a backend you control.** With
+  `StreamRecovery.resume`, the client reconnects with `Last-Event-ID` and
+  continues the same answer. The Anthropic, OpenAI Chat and OpenAI Responses
+  APIs do not support this through this package; against them `resume` fails
+  on the first event. `restart` re-sends the request instead, which starts a
+  new generation.
+
+### Results
+
+A fake server emits a numbered token sequence. A seeded fault profile disturbs
+the stream, and an independent oracle, which knows only what the server sent,
+predicts the exact answer. Each run must match it token for token. It must
+also send the right `Last-Event-ID` on every reconnect, never show a lost,
+duplicated or reordered token in any intermediate state, and leave no
+subscription, timer or socket behind. Every row runs in CI on every push, in
+all three recovery modes, and a failure prints a seed that reproduces it.
+
+| Fault profile | What is injected | Simulated (1,000 seeds × 3 modes) | Real socket (50 seeds × 3 modes) |
+| --- | --- | --- | --- |
+| Byte splits | Every byte arrives, split at arbitrary points, including inside UTF-8 characters and SSE fields | Held | Held |
+| Latency and gaps | Up to 55 s before the first byte and between chunks (idle timeout 60 s) | Held | Not run |
+| Drop mid-stream | Network error at an arbitrary byte; on the socket, inside an HTTP chunk | Held | Held |
+| Truncated event | Clean close in the middle of an event | Held | Held |
+| Early clean close | Clean close between events, before completion | Held | Held |
+| Repeated reconnects | 2–5 failed attempts in a row: drops, early closes, idle stalls, refused, HTTP 503 or slow opens, including a reconnect that itself fails | Held | Held |
+| Malformed SSE | One corrupted event: missing blank line, stray carriage return, misspelled `id` | Held | Held |
+| Retries run out | One retry fewer than the faults | Held | — |
+| Cancel or dispose mid-stream | The caller stops listening, or disposes the client | Held | Cancel only: held, the client closes the socket within 1 s |
+
+"Held" means, per mode:
+
+- **`none`:** the stream ends in `AiStreamFailed` with exactly the tokens that
+  fully arrived.
+- **`restart`:** it ends with exactly the final attempt's full token
+  sequence.
+- **`resume`:** it ends with exactly the original sequence, with replayed
+  events skipped.
+- **Malformed events:** the stream fails visibly, with exactly the tokens
+  before the corruption, in every mode.
+
+The harness found two bugs, both fixed in 2.1.0. One of them, a stray
+carriage return that makes every conformant SSE client lose an event, is
+written up in the [case study](doc/case-study-stray-carriage-return.md).
+
+### What is simulated, and what is not proven
+
+- **Simulated:** the first results column uses a fake transport in fake time,
+  so a 55-second gap runs in microseconds. It covers the engine, but not the
+  HTTP client.
+- **Real socket:** the second column serves the same plans from a real HTTP
+  server on the loopback interface. It destroys sockets mid-response and reads
+  them through the package's `dart:io` transport. It runs in real time, so
+  the long-gap profile is not run there.
+- **Not proven by these tests:** real provider endpoints (the profiles use the
+  Claude event format from a fake server), real browsers (the web transport
+  has only a smoke test under Node), real mobile radios and their network
+  stacks, and iOS or Android devices.
+- **Out of reach for any client:** corruption that is still valid SSE, such as
+  a misspelled `data` field name. See [limitations](doc/limitations.md).
+
 ## Install
 
 ```sh
@@ -90,19 +161,10 @@ final states = client.stream(AiStreamRequest(
 ));
 ```
 
-### In a Flutter widget
+### In Flutter
 
-```dart
-StreamBuilder<AiStreamState>(
-  stream: _states, // create once in initState, not in build
-  builder: (context, snap) => switch (snap.data) {
-    null || AiStreamConnecting() => const CircularProgressIndicator(),
-    AiStreamFailed(:final failure, :final snapshot) =>
-      Text('${snapshot.text}\n\n⚠️ ${failure.message}'),
-    final state => Text(state.snapshot.text),
-  },
-);
-```
+Exports `Stream<AiStreamState>`. Use it with `StreamBuilder`, or with Bloc, or
+with Riverpod — this package imposes no state-management choice.
 
 ## States
 
@@ -341,15 +403,18 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ```sh
 dart analyze
-dart test
+dart test                                      # includes a quick chaos pass
+CHAOS_SEEDS=1000 dart test test/chaos_tier_a_test.dart test/chaos_metrics_test.dart
+CHAOS_SOCKET_SEEDS=50 dart test test/chaos_tier_b_test.dart
+CHAOS_SEED=17 dart test test/chaos_tier_a_test.dart   # reproduce one seed
 dart run example/resilient_ai_stream_example.dart
 ```
 
-Tests include SSE byte boundaries, interruption/replay, typed provider errors,
-restart state reset, timeouts, cancellation, incremental JSON healing (including
-prefix and chunking properties), OpenAI Chat/Responses tool calls and usage,
-frame-scheduled coalescing, and local HTTP integration. CI also compiles the web
-transport to JavaScript and runs it under Node against a local streaming server.
+Besides the bad-network harness, the tests cover SSE byte boundaries, typed
+provider errors, timeouts, cancellation, incremental JSON healing, OpenAI Chat
+and Responses tool calls and usage, frame-scheduled coalescing, and local HTTP
+integration. CI also compiles the web transport to JavaScript and runs it under
+Node against a local streaming server.
 
 Protocol references: [WHATWG SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 and [Claude streaming](https://platform.claude.com/docs/en/build-with-claude/streaming).

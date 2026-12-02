@@ -12,6 +12,15 @@ New:
   Overhead measured at about 1–2% per token; see `doc/metrics.md`.
   `metricsClock` makes durations deterministic in tests.
 
+Documentation:
+
+- The README now publishes the bad-network results: each fault profile, what
+  is injected, and whether the invariant held on a simulated transport and on
+  a real socket, with what is simulated and what is not proven.
+- The stray carriage return case study is reframed as what it is: a property
+  of the SSE protocol that every conformant client shares, verified in
+  Chrome, Node and two Python clients.
+
 ## 2.1.0
 
 **Upgrade if you use 2.0.0. Version 2.0.0 could silently drop part of an
