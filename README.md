@@ -213,7 +213,8 @@ an interruption (`NetworkStreamFailure`), so recovery policies can retry it.
 Claude in-band `error` events become `ProtocolParseStreamFailure`, preserving
 the provider error type/message and partial answer. They are not automatically
 retried by the default policy. Unknown event types are ignored for compatibility.
-HTTP failures retain their status and body. Malformed UTF-8 is a protocol failure.
+HTTP failures retain their status and body. Malformed UTF-8, an event whose
+JSON is malformed, and mixed line endings are protocol failures.
 
 ## Cancellation and timeouts
 
@@ -276,7 +277,9 @@ cancel). It has not been tested against live provider endpoints or in every
 browser. Browsers cannot hide an API key: call your own backend, not a provider
 directly.
 
-The SSE parser follows field whitespace rules, supports LF/CRLF/CR, multiline
+The SSE parser follows field whitespace rules, supports LF, CRLF or CR line
+endings (but not a mix of lone CR with LF, a deliberate deviation from the
+specification; see [doc/limitations.md](doc/limitations.md)), multiline
 data, empty data fields, comments, BOM, and persistent/resettable IDs. Incomplete
 SSE events at EOF are discarded. This is a parser and AI stream engine, not a
 complete browser EventSource implementation; `retry:` does not override the

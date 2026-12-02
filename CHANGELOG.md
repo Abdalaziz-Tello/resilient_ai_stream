@@ -1,40 +1,65 @@
-## Unreleased
+## 2.1.0
+
+**Upgrade if you use 2.0.0. Version 2.0.0 could silently drop part of an
+answer and still report the stream as completed** when the server, or a
+proxy in between, sent malformed SSE. The stream ended in
+`AiStreamCompleted` with a normal finish reason, and nothing showed that text
+was missing. 2.1.0 reports these streams as `AiStreamFailed` with a
+`ProtocolParseStreamFailure` and keeps everything received before the
+corruption. See `doc/case-study-stray-carriage-return.md`.
 
 Fixed:
 
-- **A malformed event no longer disappears silently.** An SSE event whose data
-  starts with `{` but is not valid JSON (for example two events with no blank
-  line between them, or a line cut by a stray carriage return) used to be
-  skipped by the Claude and OpenAI adapters, or shown as raw JSON in the answer
-  by `CustomRagAdapter`, and the stream could still end as completed. It now
-  fails the stream with `ProtocolParseStreamFailure`, keeping everything
-  received before it. The default retry policy does not retry it.
+- **A stray carriage return could drop a whole event.** In a stream that uses
+  line feeds, a lone CR in the first characters of a `data:` line made that
+  event disappear while the stream completed normally. Found by the new
+  bad-network test harness (29 of 1,000 seeded malformed-SSE runs). Fixed by
+  rejecting mixed line endings, which is a deliberate deviation from the SSE
+  specification; see below.
+- **A malformed JSON event was skipped or shown as raw text.** An event whose
+  data starts with `{` but is not valid JSON (for example two events with no
+  blank line between them) was skipped by the Claude and OpenAI adapters, or
+  shown as raw JSON in the answer by `CustomRagAdapter`. It now fails the
+  stream visibly. The default retry policy does not retry it.
+- **A bug in caller-supplied code ended the stream silently.** If a custom
+  `RetryPolicy` or transport threw something other than an `AiStreamFailure`,
+  the state stream closed after its last state as if the answer had simply
+  stopped. The error is now added to the state stream, so an `await for` loop
+  rethrows it.
+- **Cancelling could leak an error to the app.** If the connection failed
+  while a caller was cancelling, the failure reached the app's zone as an
+  uncaught error. Errors that arrive after the caller has cancelled are now
+  discarded.
 
-- **A bug in caller-supplied code no longer ends the stream silently.** If a
-  custom `RetryPolicy` or transport threw something other than an
-  `AiStreamFailure`, the state stream closed after its last state as if
-  nothing had happened, and the error reached only the zone. The error is now
-  added to the state stream, so an `await for` loop rethrows it.
+Known deviation from the SSE specification:
 
-- **A stray carriage return no longer loses an event.** In a stream that uses
-  line feeds, a lone carriage return near the start of a `data:` line split
-  the line into unknown fields, which the SSE parser ignored, so the event
-  vanished and the stream could still end as completed. Streams that mix lone
-  CR with LF line endings are now rejected with `ProtocolParseStreamFailure`.
-  Found by the bad-network test harness.
+- **Mixed line endings are rejected.** The specification allows a stream to
+  mix CR, LF and CRLF line endings. 2.1.0 accepts each on its own, but fails a
+  stream that mixes a lone CR with LF-based endings. A stray CR and an
+  intended one are the same byte, so following the specification is exactly
+  what dropped the event above. We know of no AI provider that mixes line
+  endings. See `doc/limitations.md`.
 
-- **Cancelling no longer leaks an error to the app.** If the connection
-  failed while a caller was cancelling a stream, the failure escaped as an
-  uncaught error in the app's zone. Errors that arrive after the caller has
-  cancelled are now discarded. Found by the bad-network test harness.
-
-Behaviour change:
+Behaviour changes:
 
 - A stream that mixes lone CR line endings with LF or CRLF endings now fails
   as malformed. Streams that consistently use LF, CRLF or CR are unaffected.
 - A plain-text custom backend whose chunk starts with `{` but is not valid
   JSON now fails as malformed instead of showing the chunk as text. Send text
   that can contain JSON inside a JSON envelope (`{"text": "..."}`).
+- A non-`AiStreamFailure` error from a custom `RetryPolicy` or transport is
+  now delivered on the state stream instead of only to the zone.
+
+Documentation and tests:
+
+- `doc/recovery-semantics.md` states, per provider and recovery mode, what
+  "recovery" means: resuming the same generation versus keeping and reporting
+  what arrived.
+- `doc/limitations.md` lists deliberate deviations and what no SSE client can
+  detect.
+- A seeded bad-network harness now runs in CI: a fake transport in fake time
+  (1,000 seeds per fault profile and recovery mode) and a real loopback socket
+  (50 seeds), each checked token for token against an independent oracle.
 
 ## 2.0.0
 
