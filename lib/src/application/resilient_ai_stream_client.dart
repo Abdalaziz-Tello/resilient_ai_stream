@@ -46,12 +46,15 @@ final class ResilientAiStreamClient {
   /// emitted once per frame and [uiCoalesceInterval] is ignored.
   final FrameScheduler? frameScheduler;
 
-  /// Called once per stream, when it ends, with its [AiStreamMetrics];
-  /// `null` (the default) turns measuring off, at the cost of one null check
-  /// per event.
+  /// Called once for every stream that is listened to, after it has ended
+  /// and its state stream has closed, with its [AiStreamMetrics]. `null` (the
+  /// default) turns measuring off, at the cost of one null check per event.
   ///
-  /// Called before the state stream closes. If it throws, the error is
-  /// reported to the current zone and the stream is not affected.
+  /// A stream that is never listened to never starts, so it is not measured.
+  /// If the callback throws, the stream has already closed and is not
+  /// affected; the error is reported to the current zone as an uncaught
+  /// error. In a plain Dart program with no error handler, that ends the
+  /// program, as any uncaught error does.
   final void Function(AiStreamMetrics metrics)? onMetrics;
 
   /// Time source for [onMetrics]; inject one in tests. Defaults to a
@@ -325,6 +328,7 @@ final class ResilientAiStreamClient {
 
     Future<void> executeResilientLoop() async {
       int attempt = 0;
+      AiStreamFailure? pendingRetryCause;
       recorder = onMetrics == null ? null : StreamMetricsRecorder(metricsClock);
       coalescer.schedule(currentState, forceImmediate: true);
       try {
@@ -345,6 +349,12 @@ final class ResilientAiStreamClient {
             final effectiveRequest = request
                 .copyWithExtraHeaders(headers)
                 .withCancellation(abort.future);
+            // A reconnect is counted only here, when the new connection is
+            // actually requested; one cancelled before this never happened.
+            if (pendingRetryCause case final cause?) {
+              recorder?.onRetry(cause);
+              pendingRetryCause = null;
+            }
             final pending =
                 _transport.openByteStream(effectiveRequest).then((bytes) {
               if (abort.isCompleted) {
@@ -407,11 +417,13 @@ final class ResilientAiStreamClient {
                     message:
                         'Resume requires a unique explicit SSE id on every application event.');
               }
-              recorder?.onFrameApplied();
               for (final event in events) {
                 applyDomainEvent(event);
-                if (currentState is AiStreamCompleted) return;
+                if (currentState is AiStreamCompleted) break;
               }
+              // Counted only once every event of the frame applied cleanly.
+              recorder?.onFrameApplied();
+              if (currentState is AiStreamCompleted) return;
               if (frame.idIsExplicit && frame.id != null) {
                 snapshot = snapshot.copyWith(lastEventId: frame.id);
                 if (recovery == StreamRecovery.resume) seenIds.add(frame.id!);
@@ -462,7 +474,6 @@ final class ResilientAiStreamClient {
             await iterator?.cancel();
             iterator = null;
             final delay = _retryPolicy.delayForAttempt(attempt);
-            recorder?.onRetry(failure);
             currentState = AiStreamReconnecting(
               attempt: attempt,
               maxRetries: _retryPolicy.maxRetries,
@@ -479,6 +490,7 @@ final class ResilientAiStreamClient {
               delayTimer.cancel();
             }
             if (isCancelled) return;
+            pendingRetryCause = failure;
             if (recovery == StreamRecovery.restart) {
               snapshot = const AiStreamSnapshot();
               seenIds.clear();
@@ -520,8 +532,10 @@ final class ResilientAiStreamClient {
           terminalFailure,
           snapshot.usage,
         );
-        if (metrics != null) _deliverMetrics(metrics);
         if (!isCancelled) await controller.close();
+        // After the close, in every path: the measurements describe a stream
+        // that has ended, and a throwing callback cannot affect it.
+        if (metrics != null) _deliverMetrics(metrics);
       }
     }
 
