@@ -22,7 +22,110 @@ and in the browser.
   arguments.
 - **Explicit recovery.** Nothing is resent unless you opt in to `restart` or
   `resume`.
+- **Optional stream metrics.** One callback reports how each stream went:
+  retries and why, time to first token, the worst gap, and the provider's
+  token usage. See [Measuring streams](#measuring-streams).
 - **Zero dependencies.** Only the Dart SDK; works with `dart:io` and `fetch`.
+
+## Behaviour on bad networks: the evidence
+
+The package recovers mid-stream and publishes the evidence: no lost token, no
+duplicate, under the fault profiles below. "Recovers" means one of two
+different things, and they hold under different conditions
+([details](doc/recovery-semantics.md)):
+
+- **Preserve and report, with any provider.** Every event that fully arrived
+  is kept, an interruption ends in `AiStreamFailed` with a typed failure, and
+  nothing is duplicated or corrupted, including across UTF-8 and SSE chunk
+  boundaries.
+- **Resume the same generation, only with a backend you control.** With
+  `StreamRecovery.resume`, the client reconnects with `Last-Event-ID` and
+  continues the same answer. The Anthropic, OpenAI Chat and OpenAI Responses
+  APIs do not support this through this package; against them `resume` fails
+  on the first event. `restart` re-sends the request instead, which starts a
+  new generation.
+
+### Results
+
+A fake server emits a numbered token sequence. A seeded fault profile disturbs
+the stream, and an independent oracle, which knows only what the server sent,
+predicts the exact outcome. Every run is checked for:
+
+- **the exact outcome:** the terminal state, failure type and answer text the
+  oracle predicts, token for token;
+- **the resume cursor:** the exact `Last-Event-ID` on every reconnect;
+- **every intermediate state:** none ever shows a lost, duplicated or
+  reordered token;
+- **the metrics counts:** reconnects and their causes, text deltas, replays
+  skipped, events applied after a reconnect, and bytes;
+- **no uncaught errors.**
+
+The simulated tier also checks that no subscription or timer is left alive,
+that every request is told to abort, and the metrics' timings to the
+microsecond. The real-socket tier also checks that every socket is closed.
+Both tiers run in CI on every push, and a failure prints a seed that
+reproduces it.
+
+| Fault profile | What is injected | Simulated: fake transport, fake time, 1,000 seeds | Real socket: loopback HTTP server, 50 seeds |
+| --- | --- | --- | --- |
+| Byte splits | Every byte arrives, split at arbitrary points, including inside UTF-8 characters and SSE fields | Held, 3 modes | Held, 3 modes |
+| Latency and gaps | Up to 55 s before the first byte and between chunks (idle timeout 60 s) | Held, 3 modes | Not run (real time) |
+| Drop mid-stream | Network error at an arbitrary byte; on the socket, inside an HTTP chunk | Held, 3 modes | Held, 3 modes |
+| Truncated event | Clean close in the middle of an event | Held, 3 modes | Held, 3 modes |
+| Early clean close | Clean close between events, before completion | Held, 3 modes | Held, 3 modes |
+| Repeated reconnects | 2–5 failed attempts in a row: drops, early closes, idle stalls, refused opens (on the socket: accepted, then closed at once), HTTP 503, or opens slower than the deadline, including a reconnect that itself fails | Held, 3 modes | Held, 3 modes |
+| Malformed SSE | One corrupted event: missing blank line, stray carriage return, or misspelled `id` | Held, 3 modes | Held, 3 modes |
+| Retries run out | One retry fewer than the faults need | Held, `restart` and `resume` (not applicable to `none`) | Not run |
+| Cancel mid-stream | The caller stops listening at a seeded point | Held, 3 modes | Held, 3 modes: the client closes the socket within 1 s while the server stalls |
+| Dispose mid-stream | The caller disposes the client | Held, 3 modes | Not run |
+
+"Held" means the run ends exactly as the oracle predicts:
+
+- **No fault** (byte splits, latency): every mode completes with the full
+  token sequence.
+- **A connection fails:**
+  - `none` ends in `AiStreamFailed` with exactly the tokens that fully
+    arrived;
+  - `restart` completes with exactly the final attempt's full sequence;
+  - `resume` completes with exactly the original sequence, with replayed
+    events skipped.
+- **Retries run out:** `AiStreamFailed` with `MaxRetriesExceededFailure`.
+  `resume` keeps every token so far; `restart` keeps the last attempt's.
+- **Malformed SSE:**
+  - a missing blank line or a stray carriage return fails visibly, with
+    exactly the tokens before the corruption, in every mode;
+  - a misspelled `id` is harmless in `none` and `restart`, which do not use
+    IDs, so the stream completes, and `resume`, which needs them, rejects it
+    visibly.
+- **Cancel or dispose:** no reconnect afterwards, and nothing left alive.
+
+On the real socket, a rejected (malformed) stream is checked to have read *at
+most* the bytes sent, because the client stops reading at the rejection.
+Every other stream must read exactly the bytes sent.
+
+The harness found two bugs, both fixed in 2.1.0. One of them is a stray
+carriage return that makes every conformant SSE client drop an event or
+deliver it empty. It is written up in the
+[case study](doc/case-study-stray-carriage-return.md).
+
+### What is simulated, and what is not proven
+
+- **Simulated:** the first results column uses a fake transport in fake time,
+  so a 55-second gap runs in microseconds. It covers the engine, but not the
+  HTTP client.
+- **Real socket:** the second column serves the same plans from a real HTTP
+  server on the loopback interface. It destroys sockets mid-response and reads
+  them through the package's `dart:io` transport. It runs in real time, so
+  the long-gap profile is not run there, and metric timings are not checked
+  there.
+- **Not proven by these tests:**
+  - real provider endpoints (the profiles use the Claude event format from a
+    fake server);
+  - real browsers (the web transport has only a smoke test under Node);
+  - real mobile radios and their network stacks;
+  - iOS or Android devices.
+- **Out of reach for any client:** corruption that is still valid SSE, such as
+  a misspelled `data` field name. See [limitations](doc/limitations.md).
 
 ## Install
 
@@ -90,19 +193,10 @@ final states = client.stream(AiStreamRequest(
 ));
 ```
 
-### In a Flutter widget
+### In Flutter
 
-```dart
-StreamBuilder<AiStreamState>(
-  stream: _states, // create once in initState, not in build
-  builder: (context, snap) => switch (snap.data) {
-    null || AiStreamConnecting() => const CircularProgressIndicator(),
-    AiStreamFailed(:final failure, :final snapshot) =>
-      Text('${snapshot.text}\n\n⚠️ ${failure.message}'),
-    final state => Text(state.snapshot.text),
-  },
-);
-```
+Exports `Stream<AiStreamState>`. Use it with `StreamBuilder`, or with Bloc, or
+with Riverpod — this package imposes no state-management choice.
 
 ## States
 
@@ -196,6 +290,22 @@ A changed provider message ID while resuming is rejected.
 The package no longer invents an `X-Stream-Offset` header. It does not promise
 that provider APIs support resumption just because they use SSE. With direct
 provider APIs, use the default policy or explicitly choose restart.
+
+## Measuring streams
+
+Pass `onMetrics` to measure each stream. It is off by default.
+
+```dart
+final client = ResilientAiStreamClient(
+  onMetrics: (m) => print('${m.outcome.name}: retries=${m.retryCount}, '
+      'firstToken=${m.timeToFirstToken}, worstGap=${m.maxTokenGap}'),
+);
+```
+
+It is called once for every stream that is listened to, after the stream has
+closed. Field definitions, how each one is verified, and the measured overhead
+(about 1–2% per token on a laptop; not yet measured on a phone) are in
+[doc/metrics.md](doc/metrics.md).
 
 ## Completion and failure
 
@@ -341,15 +451,18 @@ See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ```sh
 dart analyze
-dart test
+dart test                                      # includes a quick chaos pass
+CHAOS_SEEDS=1000 dart test test/chaos_tier_a_test.dart test/chaos_metrics_test.dart
+CHAOS_SOCKET_SEEDS=50 dart test test/chaos_tier_b_test.dart
+CHAOS_SEED=17 dart test test/chaos_tier_a_test.dart   # reproduce one seed
 dart run example/resilient_ai_stream_example.dart
 ```
 
-Tests include SSE byte boundaries, interruption/replay, typed provider errors,
-restart state reset, timeouts, cancellation, incremental JSON healing (including
-prefix and chunking properties), OpenAI Chat/Responses tool calls and usage,
-frame-scheduled coalescing, and local HTTP integration. CI also compiles the web
-transport to JavaScript and runs it under Node against a local streaming server.
+Besides the bad-network harness, the tests cover SSE byte boundaries, typed
+provider errors, timeouts, cancellation, incremental JSON healing, OpenAI Chat
+and Responses tool calls and usage, frame-scheduled coalescing, and local HTTP
+integration. CI also compiles the web transport to JavaScript and runs it under
+Node against a local streaming server.
 
 Protocol references: [WHATWG SSE](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
 and [Claude streaming](https://platform.claude.com/docs/en/build-with-claude/streaming).

@@ -1,6 +1,10 @@
 include: package:lints/recommended.yaml
 
 analyzer:
+  # Repo-only tooling packages (each with its own pubspec and SDK) are
+  # analyzed on their own; on a fresh clone they are unresolved here.
+  exclude:
+    - tool/**
   language:
     strict-casts: true
     strict-inference: true

@@ -1,130 +1,171 @@
-# Case study: the stray carriage return
+# The stray carriage return: an event every conformant SSE client loses
 
-*How a seeded bad-network harness found an answer that completed with a word
-missing, in a parser that was following the specification.*
+*One stray `\r` in a Server-Sent Events stream makes an event disappear, and
+the SSE specification requires it. Every client we tested, in three languages
+and one browser, does exactly what the specification says: it drops the event,
+or delivers it empty, and reports nothing. A seeded test harness found the
+case; this is what it is, how far it reaches, and why `resilient_ai_stream`
+now refuses such a stream instead of swallowing it.*
 
-## The bug in one example
+## The case in one stream
 
-A Claude-format stream sends three pieces of text: `Hello `, `world `,
-`again`. The second event carries one stray carriage return (`\r`) a few
-characters into its `data:` line:
+A server sends three messages with ordinary LF line endings: `Hello `,
+`world `, `again`. In the second one, a single carriage return has crept into
+the `data:` line, three characters in:
 
 ```text
-id: 2
-event: content_block_delta
-dat\ra: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world "}}
+data: Hello ⏎
+⏎
+dat\ra: world ⏎
+⏎
+data: again ⏎
+⏎
 ```
 
-What `resilient_ai_stream` 2.0.0, the published version, reported:
+What the client delivers to the application depends on where the stray CR
+lands. Results from Chrome 158 (`EventSource`), Node 22.21 (`EventSource`),
+and the Python clients sseclient-py 2.1.0 and httpx-sse 0.4.3, all identical:
 
-| Where the stray CR sits | Final state | `finishReason` | Answer text |
-| --- | --- | --- | --- |
-| after `d` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-| after `da` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-| after `dat` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-| after `data` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-| after `data:` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-| after `data: ` | `AiStreamCompleted` | `end_turn` | `Hello again` |
-
-An entire event, `world `, was gone. The stream still reported a normal,
-successful completion. No error, no warning, no failure state: an app would
-show a fluent-looking answer with a hole in it and every reason to trust it.
-
-Version 2.1.0 reports the same six streams as `AiStreamFailed` with a
-`ProtocolParseStreamFailure`, keeping `Hello `, the text that arrived intact.
-(These results come from running the same reproduction against the published
-2.0.0 commit and against the fix.)
-
-## Why the parser did this
-
-The parser was not careless. It followed the SSE specification, and that is
-the uncomfortable part.
-
-The specification accepts three line endings: CRLF, a lone LF, and a lone CR.
-So a stray CR is not an invalid byte; it ends the line. `dat\ra: {...}`
-becomes two lines, `dat` and `a: {...}`. Neither is a field the specification
-knows, and unknown fields must be ignored. The event is left with no data, and
-an event with no data is never dispatched. The other positions fail the same
-way: after `data`, the remainder starts with `:` and becomes a comment; after
-`data:` or `data: `, the event gets empty data and the JSON becomes an
-unknown field.
-
-Every step was correct by the specification. The sum was silent data loss.
-
-## How it was found
-
-The package's claim is resilience on bad networks, so we built a test harness
-to turn that claim into evidence. A fake server emits a numbered sequence of
-tokens. A fault profile disturbs the stream, chosen by a seed: byte splits at
-arbitrary points, drops, early closes, long gaps, repeated reconnects, and
-malformed SSE. An independent oracle, which knows only what the server put on
-the wire, predicts the exact answer a correct client must end up with. Every
-run must match it token for token.
-
-The malformed-SSE profile corrupts one event per run: a missing blank line, a
-misspelled `id` field, or a stray carriage return at a random position in the
-`data:` line.
-
-At 60 seeds, the profile passed. At 1,000 seeds per recovery mode, 29 runs
-failed in each mode, about 3% of the profile's runs. The oracle reported
-"completed, expected a protocol failure", and a second check, that no
-intermediate state ever shows a lost or reordered token, flagged the same runs
-as soon as the gap appeared.
-
-Sorting the 1,000 runs by corruption made the pattern exact:
-
-| Corruption | Runs | Outcome on the fixed adapters, before the parser fix |
+| Stray CR after | Messages delivered | `world ` |
 | --- | --- | --- |
-| Stray CR inside the JSON | 326 | All failed visibly |
-| Missing blank line | 331 | All failed visibly |
-| Misspelled `id` field | 314 | All correct |
-| **Stray CR in the first six characters of the `data:` line** | **29** | **All 29 lost their event and completed** |
+| *(no stray CR)* | `Hello `, `world `, `again` | delivered |
+| `d`, `da` or `dat` | `Hello `, `again` | **the event is gone** |
+| `data`, `data:` or `data: ` | `Hello `, `""`, `again` | **the event arrives with empty data** |
 
-(The first two rows were already caught by an earlier fix in the same release,
-which makes an event that starts with `{` but is not valid JSON fail visibly.
-In 2.0.0 those were lost silently too.)
+No error event fires, no exception is raised, and the connection stays
+healthy. The stream simply continues with one message missing or blank.
 
-Two things made this findable. The harness checks the exact output, not "an
-error was handled"; and it is seeded, so the 29 failures were not flaky, each
-one reproduced from its seed on every run. Sixty seeds were not enough to hit
-a six-character window often; a thousand were.
+**The careful practice is what hides the damage.** When the event is dropped,
+nothing reaches the application at all. When it arrives empty, one trace
+remains: an application that parses every message as JSON fails on `""`, and
+that failure is visible. But skipping empty messages is an ordinary defensive
+guard in SSE consumers, and an application that writes it turns that visible
+failure into a silent loss. Whether the text is dropped or emptied, the
+careful client ends up showing the user an answer with a hole in it and no
+sign of trouble. `resilient_ai_stream` 2.0.0 was one of them: its adapters
+skipped events with empty data.
 
-## What it meant for 2.0.0
+## Why every conformant client does this
 
-Anyone on 2.0.0 whose server, or a proxy in between, ever emitted a stray
-carriage return near the start of a `data:` line would have received an answer
-with that event missing and a completed stream. The same was true, in 2.0.0,
-for an event whose JSON was malformed, for example two events run together by
-a missing blank line: the Claude and OpenAI adapters skipped it, and
-`CustomRagAdapter` showed it as raw JSON.
+The WHATWG HTML Living Standard, section "Parsing an event stream", allows
+three line endings, `end-of-line = ( cr lf / cr / lf )`: CRLF, a lone LF, or a
+lone CR. A carriage return on its own is therefore not an invalid byte. It
+ends the line, exactly as the specification intends, and nothing in the
+specification forbids mixing line endings within one stream.
 
-How often this happens in practice is unknown. It needs a server or proxy that
-corrupts the stream; we know of no AI provider that emits mixed line endings.
-The 3% is the share of harness runs that *always* inject a corruption, not a
-share of real streams. The point is not the frequency but the failure mode: when
-it happens, nothing reveals it.
+The section "Interpreting an event stream" then decides the rest:
 
-## The fix, and why it deviates from the specification
+- **`dat` ⏎ `a: world `**: two lines. `dat` has no colon, so the whole line is
+  a field name with an empty value. `a` is the field name of the second line.
+  Neither is `event`, `data`, `id` or `retry`, so for both "the field is
+  ignored". The event ends with an empty data buffer, and the dispatch steps
+  say: "If the data buffer is an empty string, set the data buffer and the
+  event type buffer to the empty string and return." No event is dispatched.
+- **`data` ⏎ `: world `**: `data` is a valid field with an empty value, which
+  adds a line feed to the data buffer, so the buffer is no longer empty and an
+  event is dispatched with empty data. `: world ` starts with a colon, which
+  makes it a comment, and comments are ignored.
+- **`data:` or `data: ` ⏎ `world `**: the same empty `data` field, then a line
+  whose field name (`world `) is unknown and ignored.
 
-A stray CR and an intended CR are the same byte. No parser can both follow
-the specification and keep that event, so 2.1.0 makes a deliberate choice: a
-stream may use LF, CRLF or CR line endings, but a stream that mixes a lone CR
-with LF-based endings is rejected as malformed, with everything before it kept.
-That is a [known deviation from the SSE specification](limitations.md), chosen
-because silent loss of answer text is the failure this package exists to
-prevent. A CR at the very end of the stream is not judged, since a connection
-cut between the CR and LF of a CRLF is an interruption, not corruption.
+The specification has no notion of a malformed event body. The `error` event
+covers connection failures only. So a conformant client has nothing to report.
+It also has no way to know: a stray CR and an intended CR are the same byte.
 
-We considered a narrower rule that accepts mixed endings and rejects only a
-lone CR surrounded by invalid fields. It would still have missed the split
-after `data`, where the remainder is a legal comment, and it deviates from the
-specification as well.
+## How far the claim reaches
 
-## What we took from it
+**Verified, by running the same stream** (reproduction in
+`tool/sse_stray_cr/`):
 
-- **Spec-conformant is not the same as safe.** A parser can follow the
-  specification line by line and still lose data silently.
-- **Assert the output, not the handling.** "An error was handled" would never
-  have flagged a stream that completed normally.
+- Chrome 158, headless (Blink's `EventSource`)
+- Node.js 22.21, built-in `EventSource` (undici)
+- Python: sseclient-py 2.1.0 and httpx-sse 0.4.3
+- Dart: `resilient_ai_stream` 2.0.0
+
+**Follows from the specification, but not run by us:** Firefox, Safari, and
+SSE clients in Go, Java, Kotlin, Swift, Rust or other languages, and other
+Dart clients. A client that follows the specification behaves as above by
+definition. A client that does **not** treat a lone CR as a line ending, for
+example one that splits lines only on LF, behaves differently, by reasoning
+rather than by test: when the CR lands after the colon it becomes part of the
+value, so `world ` arrives with a stray `\r` in front of it. When it lands
+inside the field name (`dat\ra: ...`), the field is still unknown and the
+event is still lost. We did not find such a client among those we tested, and
+we have not surveyed for them.
+
+**Unknown:** how often real servers or proxies emit a stray carriage return.
+We know of no AI provider that mixes line endings. The case needs a server or
+something in between to corrupt the stream.
+
+**Not claimed:** that an application never notices. With an empty-data event,
+an application that parses every message as JSON fails on `""`, which is
+visible. Only one that skips empty messages loses the text silently, and that
+guard is common, which is the point above. When the event is dropped
+entirely, there is nothing for the application to notice at all.
+
+## How we found it
+
+`resilient_ai_stream` turns AI provider streams (Claude, OpenAI, custom RAG
+backends) into UI states for Dart and Flutter apps, aimed at users on weak
+networks. To back that claim with evidence, we built a seeded test harness. A
+fake server emits a numbered token sequence, a fault profile disturbs the
+stream, and an independent oracle, which knows only what the server put on the
+wire, predicts the exact answer a correct client must end up with. Every run
+must match it token for token, and any failing run reproduces from its seed.
+
+One profile corrupts a single event per run: a missing blank line, a
+misspelled `id` field, or a stray carriage return at a random position in the
+`data:` line. At 60 seeds it passed. At 1,000 seeds per recovery mode, 29 runs
+failed in each mode, about 3% of the profile's runs. In every one of them the
+stream reported a normal completion with one token missing. Sorted by
+corruption, the pattern was exact: all 29 were a stray CR in the first six
+characters of a `data:` line, and every such run lost its event. A stray CR
+inside the JSON payload broke the JSON, which an earlier fix already made the
+client reject, and those 326 runs failed visibly.
+
+The 3% is the share of runs that always inject a corruption, not a share of
+real streams. Sixty seeds rarely hit a six-character window; a thousand always
+did.
+
+## What it meant for `resilient_ai_stream` 2.0.0
+
+Version 2.0.0 parsed SSE exactly as the specification says. For a Claude
+stream, the client applied `Hello ` and `again`, skipped the empty event (an
+empty event carries no text for an AI stream), and ended in
+`AiStreamCompleted` with finish reason `end_turn` and the text `Hello again`.
+An app would have shown a fluent answer with a word missing and every reason
+to trust it. Version 2.0.0 also skipped, or showed as raw JSON, an event whose
+JSON was malformed.
+
+## What 2.1.0 does instead: refuse, visibly
+
+Since no parser can both conform and keep the event, `resilient_ai_stream`
+2.1.0 makes a deliberate choice and documents it as a
+[known deviation from the SSE specification](limitations.md). A stream may use
+LF, CRLF or CR line endings, but one that mixes a lone CR with LF-based endings
+is rejected. The client ends in `AiStreamFailed` with a
+`ProtocolParseStreamFailure` and keeps everything that arrived intact (here,
+`Hello `). A CR that is the very last byte of the stream is not judged,
+because a connection cut between the CR and LF of a CRLF is an interruption,
+not corruption.
+
+The trade-off is explicit. A server that deliberately mixes line endings,
+which the specification allows, is now rejected. We know of no AI provider
+that does, and a server that does can normalise its line endings, or a custom
+transport can do it before the parser. A narrower rule that tolerates mixing
+and rejects only a lone CR between invalid fields would still miss the
+`data` ⏎ `: world ` split, where the remainder is a legal comment, and would
+deviate from the specification as well.
+
+## What to take from it
+
+- **"Spec-conformant" is not the same as "lossless".** Every client here is
+  correct, and the text is still gone.
+- **If you consume SSE, do not silently skip an unexpectedly empty message.**
+  The defensive guard that skips empty data is what turns this corruption from
+  a visible failure into a silent one. Here an empty message is the only trace
+  a lost message leaves, so treat it as a symptom, not as noise.
+- **Assert the output, not the handling.** A test that checks "an error was
+  handled" would never flag a stream that completed normally.
 - **Seed everything, and run enough seeds.** A six-character window in a
   hundred-character line is rare per run and certain across a thousand.

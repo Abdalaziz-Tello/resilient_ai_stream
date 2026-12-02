@@ -19,6 +19,9 @@ final class SocketConnectionRecord {
 
   /// Completes when the socket is fully closed, by either side.
   final Completer<void> closed = Completer<void>();
+
+  /// Response-body bytes the server wrote, excluding HTTP framing.
+  int bodyBytesSent = 0;
 }
 
 /// A real HTTP server on the loopback interface that serves a
@@ -119,13 +122,13 @@ final class SocketChaosServer {
             StallPastIdleTimeout() ||
             CorruptEvent():
         final wire = _scripted.respond(record.attempt, record.lastEventId);
-        await _stream(socket, wire, fault, record.attempt);
+        await _stream(socket, wire, fault, record);
     }
   }
 
   Future<void> _stream(Socket socket, WireLayout wire, ConnectionFault fault,
-      int attempt) async {
-    final rng = SplitMix64(deriveSeed(plan.seed, 3000 + attempt));
+      SocketConnectionRecord record) async {
+    final rng = SplitMix64(deriveSeed(plan.seed, 3000 + record.attempt));
     final cut = switch (fault) {
       DropConnection(:final at) ||
       CloseEarly(:final at) ||
@@ -146,6 +149,7 @@ final class SocketChaosServer {
     while (offset < cut) {
       final end = (offset + rng.nextIntInRange(1, 40)).clamp(0, cut);
       await _writeChunk(socket, wire.bytes.sublist(offset, end));
+      record.bodyBytesSent += end - offset;
       offset = end;
       if (rng.nextInt(4) == 0) {
         await Future<void>.delayed(Duration(milliseconds: rng.nextInt(3)));

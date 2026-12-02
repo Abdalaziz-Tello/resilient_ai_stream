@@ -10,6 +10,7 @@ import '../domain/contracts/ai_stream_transport.dart';
 import '../domain/contracts/json_healer.dart';
 import '../domain/contracts/retry_policy.dart';
 import '../domain/entities/ai_stream_messages.dart';
+import '../domain/entities/ai_stream_metrics.dart';
 import '../domain/entities/ai_stream_request.dart';
 import '../domain/entities/stream_recovery.dart';
 import '../domain/entities/ai_stream_snapshot.dart';
@@ -19,6 +20,7 @@ import '../domain/failures/ai_stream_failure.dart';
 import '../domain/states/ai_stream_state.dart';
 import '../infrastructure/adapters/composite_ai_adapter.dart';
 import '../infrastructure/transports/default_http_transport.dart';
+import 'stream_metrics_recorder.dart';
 
 /// High-level orchestrator adhering to Dependency Inversion (DIP).
 /// Coordinates transport, UTF-8 SSE decoding, protocol adaptation, partial JSON
@@ -43,6 +45,21 @@ final class ResilientAiStreamClient {
   /// Optional frame hook (e.g. Flutter's frame callback). When set, updates are
   /// emitted once per frame and [uiCoalesceInterval] is ignored.
   final FrameScheduler? frameScheduler;
+
+  /// Called once for every stream that is listened to, after it has ended
+  /// and its state stream has closed, with its [AiStreamMetrics]. `null` (the
+  /// default) turns measuring off, at the cost of one null check per event.
+  ///
+  /// A stream that is never listened to never starts, so it is not measured.
+  /// If the callback throws, the stream has already closed and is not
+  /// affected; the error is reported to the current zone as an uncaught
+  /// error. In a plain Dart program with no error handler, that ends the
+  /// program, as any uncaught error does.
+  final void Function(AiStreamMetrics metrics)? onMetrics;
+
+  /// Time source for [onMetrics]; inject one in tests. Defaults to a
+  /// [Stopwatch] per stream.
+  final AiStreamMetricsClock? metricsClock;
   final Set<void Function()> _activeCancels = {};
   bool _disposed = false;
 
@@ -60,6 +77,8 @@ final class ResilientAiStreamClient {
     this.allowJsonLines = false,
     this.messages = AiStreamMessages.english,
     this.frameScheduler,
+    this.onMetrics,
+    this.metricsClock,
   })  : _incrementalHealing = jsonHealer == null,
         _transport = transport ?? DefaultHttpStreamTransport(),
         _adapter = adapter ?? CompositeAiAdapter.claudeAndCustomRag(),
@@ -86,6 +105,8 @@ final class ResilientAiStreamClient {
     bool allowJsonLines = false,
     AiStreamMessages messages = AiStreamMessages.english,
     FrameScheduler? frameScheduler,
+    void Function(AiStreamMetrics metrics)? onMetrics,
+    AiStreamMetricsClock? metricsClock,
   }) {
     return ResilientAiStreamClient(
       transport: transport,
@@ -100,6 +121,8 @@ final class ResilientAiStreamClient {
       allowJsonLines: allowJsonLines,
       messages: messages,
       frameScheduler: frameScheduler,
+      onMetrics: onMetrics,
+      metricsClock: metricsClock,
     );
   }
 
@@ -115,6 +138,9 @@ final class ResilientAiStreamClient {
     final seenIds = <String>{};
     final toolHealers = <int, IncrementalJsonHealer>{};
     final textHealer = IncrementalJsonHealer();
+    StreamMetricsRecorder? recorder;
+    AiStreamFailure? terminalFailure;
+    var isErrored = false;
     void cancel() {
       isCancelled = true;
       if (!cancelled.isCompleted) cancelled.complete();
@@ -208,6 +234,7 @@ final class ResilientAiStreamClient {
           coalescer.schedule(currentState);
 
         case TextDeltaEvent(:final textDelta):
+          recorder?.onTextDelta();
           final updatedText = snapshot.text + textDelta;
           snapshot = snapshot.copyWith(
             text: updatedText,
@@ -301,6 +328,8 @@ final class ResilientAiStreamClient {
 
     Future<void> executeResilientLoop() async {
       int attempt = 0;
+      AiStreamFailure? pendingRetryCause;
+      recorder = onMetrics == null ? null : StreamMetricsRecorder(metricsClock);
       coalescer.schedule(currentState, forceImmediate: true);
       try {
         if (_disposed) {
@@ -320,6 +349,12 @@ final class ResilientAiStreamClient {
             final effectiveRequest = request
                 .copyWithExtraHeaders(headers)
                 .withCancellation(abort.future);
+            // A reconnect is counted only here, when the new connection is
+            // actually requested; one cancelled before this never happened.
+            if (pendingRetryCause case final cause?) {
+              recorder?.onRetry(cause);
+              pendingRetryCause = null;
+            }
             final pending =
                 _transport.openByteStream(effectiveRequest).then((bytes) {
               if (abort.isCompleted) {
@@ -343,7 +378,15 @@ final class ResilientAiStreamClient {
             } finally {
               timer.cancel();
             }
-            final timedBytes = bytes.timeout(idleTimeout, onTimeout: (sink) {
+            final measuring = recorder;
+            final measuredBytes = measuring == null
+                ? bytes
+                : bytes.map<List<int>>((chunk) {
+                    measuring.onBytes(chunk.length);
+                    return chunk;
+                  });
+            final timedBytes =
+                measuredBytes.timeout(idleTimeout, onTimeout: (sink) {
               sink.addError(const NetworkStreamFailure(
                 message: 'Stream idle timeout: no bytes received.',
               ));
@@ -361,6 +404,7 @@ final class ResilientAiStreamClient {
                   frame.idIsExplicit &&
                   frame.id != null &&
                   seenIds.contains(frame.id)) {
+                recorder?.onReplaySkipped();
                 continue;
               }
               final events = _adapter.parseFrame(frame);
@@ -375,8 +419,11 @@ final class ResilientAiStreamClient {
               }
               for (final event in events) {
                 applyDomainEvent(event);
-                if (currentState is AiStreamCompleted) return;
+                if (currentState is AiStreamCompleted) break;
               }
+              // Counted only once every event of the frame applied cleanly.
+              recorder?.onFrameApplied();
+              if (currentState is AiStreamCompleted) return;
               if (frame.idIsExplicit && frame.id != null) {
                 snapshot = snapshot.copyWith(lastEventId: frame.id);
                 if (recovery == StreamRecovery.resume) seenIds.add(frame.id!);
@@ -407,18 +454,18 @@ final class ResilientAiStreamClient {
               final exhausted = recovery != StreamRecovery.none &&
                   attempt > _retryPolicy.maxRetries &&
                   _retryPolicy.shouldRetry(failure, 1);
-              currentState = AiStreamFailed(
-                failure: exhausted
-                    ? MaxRetriesExceededFailure(
-                        attemptsMade: attempt - 1,
-                        lastFailure: failure,
-                        message:
-                            'Stream failed after ${attempt - 1} retries: ${failure.message}',
-                        cause: failure.cause,
-                      )
-                    : failure,
-                snapshot: snapshot,
-              );
+              final terminal = exhausted
+                  ? MaxRetriesExceededFailure(
+                      attemptsMade: attempt - 1,
+                      lastFailure: failure,
+                      message:
+                          'Stream failed after ${attempt - 1} retries: ${failure.message}',
+                      cause: failure.cause,
+                    )
+                  : failure;
+              terminalFailure = terminal;
+              currentState =
+                  AiStreamFailed(failure: terminal, snapshot: snapshot);
               coalescer.schedule(currentState, forceImmediate: true);
               return;
             }
@@ -443,6 +490,7 @@ final class ResilientAiStreamClient {
               delayTimer.cancel();
             }
             if (isCancelled) return;
+            pendingRetryCause = failure;
             if (recovery == StreamRecovery.restart) {
               snapshot = const AiStreamSnapshot();
               seenIds.clear();
@@ -458,6 +506,7 @@ final class ResilientAiStreamClient {
           }
         }
       } on AiStreamFailure catch (failure) {
+        terminalFailure = failure;
         coalescer.schedule(AiStreamFailed(failure: failure, snapshot: snapshot),
             forceImmediate: true);
       } on Object catch (error, stackTrace) {
@@ -465,13 +514,28 @@ final class ResilientAiStreamClient {
         // transport. No AiStreamFailure type describes it, so hand it to the
         // listener unchanged: without this the stream would end normally
         // after its last state, and the error would reach only the zone.
+        isErrored = true;
         if (!isCancelled && !controller.isClosed) {
           controller.addError(error, stackTrace);
         }
       } finally {
         _activeCancels.remove(cancel);
         coalescer.dispose();
+        final metrics = recorder?.finish(
+          isCancelled
+              ? AiStreamOutcome.cancelled
+              : isErrored
+                  ? AiStreamOutcome.errored
+                  : currentState is AiStreamCompleted
+                      ? AiStreamOutcome.completed
+                      : AiStreamOutcome.failed,
+          terminalFailure,
+          snapshot.usage,
+        );
         if (!isCancelled) await controller.close();
+        // After the close, in every path: the measurements describe a stream
+        // that has ended, and a throwing callback cannot affect it.
+        if (metrics != null) _deliverMetrics(metrics);
       }
     }
 
@@ -483,6 +547,17 @@ final class ResilientAiStreamClient {
     return controller.stream;
   }
 
+  void _deliverMetrics(AiStreamMetrics metrics) {
+    try {
+      onMetrics?.call(metrics);
+    } on Object catch (error, stackTrace) {
+      // A broken metrics sink must not change the stream it measures, and
+      // must not be silent either: report it to the zone.
+      Zone.current.handleUncaughtError(error, stackTrace);
+    }
+  }
+
+  /// Cancels every active stream and closes the transport.
   Future<void> dispose() async {
     _disposed = true;
     for (final cancel in _activeCancels.toList()) {

@@ -41,6 +41,12 @@ final class ChaosRun {
 
   /// Whether `dispose()` completed.
   bool isDisposed = false;
+
+  /// The fake time at which each entry of [states] arrived.
+  final List<Duration> stateTimes = [];
+
+  /// Every measurement delivered to `onMetrics` (a correct run has one).
+  final List<AiStreamMetrics> metrics = [];
 }
 
 /// Runs [plan] through a [ResilientAiStreamClient] under [mode] with
@@ -52,13 +58,15 @@ Future<ChaosRun> runChaos(
   ChaosPlan plan,
   StreamRecovery mode, {
   required int maxRetries,
+  bool isMeasured = false,
   int? interruptAfterStates,
   void Function(
           ChaosRun run, void Function() cancel, ResilientAiStreamClient client)?
       interrupt,
 }) async {
   final time = FakeTime();
-  final transport = ChaosTransport(plan, openTimeout: chaosOpenTimeout);
+  final transport = ChaosTransport(plan,
+      openTimeout: chaosOpenTimeout, now: () => time.elapsed);
   final run = ChaosRun._(plan, mode, time, transport);
   late final ResilientAiStreamClient client;
   time.run(() {
@@ -69,6 +77,8 @@ Future<ChaosRun> runChaos(
       retryPolicy: ExponentialBackoffPolicy(maxRetries: maxRetries),
       openTimeout: chaosOpenTimeout,
       idleTimeout: chaosIdleTimeout,
+      onMetrics: isMeasured ? run.metrics.add : null,
+      metricsClock: () => time.elapsed.inMicroseconds,
     );
     late final void Function() cancel;
     final subscription = client
@@ -76,6 +86,7 @@ Future<ChaosRun> runChaos(
         .listen(
       (state) {
         run.states.add(state);
+        run.stateTimes.add(time.elapsed);
         if (run.states.length == interruptAfterStates) {
           interrupt?.call(run, cancel, client);
         }
@@ -137,7 +148,7 @@ List<String> invariantViolations(ChaosRun run, ChaosExpectation expected) {
       last.snapshot.text == expected.text,
       'text ${_summarize(last.snapshot.text)}\n'
       '   expected ${_summarize(expected.text)}');
-  problems.addAll(_progressionViolations(run));
+  problems.addAll(tokenProgressionViolations(run.states, run.plan.tokenCount));
 
   check(run.transport.aliveSubscriptionCount == 0,
       '${run.transport.aliveSubscriptionCount} byte subscriptions left alive');
@@ -151,10 +162,14 @@ List<String> invariantViolations(ChaosRun run, ChaosExpectation expected) {
 
 /// Every emitted text must be tokens 1..k of one generation, in order, and
 /// generations may only move forward.
-List<String> _progressionViolations(ChaosRun run) {
+/// Returns every emitted state whose text is not tokens 1..k of a single
+/// generation (of [tokenCount] tokens) in order, or that goes back to an
+/// earlier generation: a lost, duplicated or reordered token at any moment.
+List<String> tokenProgressionViolations(
+    List<AiStreamState> states, int tokenCount) {
   final problems = <String>[];
   var generation = 0;
-  for (final state in run.states) {
+  for (final state in states) {
     final text = state.snapshot.text;
     if (text.isEmpty) continue;
     final match = RegExp(r'^⟨g(\d+)·').firstMatch(text);
@@ -163,9 +178,8 @@ List<String> _progressionViolations(ChaosRun run) {
       continue;
     }
     final g = int.parse(match.group(1)!);
-    final full = scriptedGeneration(g, run.plan.tokenCount)
-        .map((e) => e.token ?? '')
-        .join();
+    final full =
+        scriptedGeneration(g, tokenCount).map((e) => e.token ?? '').join();
     if (!full.startsWith(text)) {
       problems.add('${state.runtimeType} shows a lost, duplicated or '
           'reordered token: ${_summarize(text)}');
@@ -190,4 +204,124 @@ String _summarize(String text) {
       .map((m) => '${m.group(1)}.${int.parse(m.group(2)!)}')
       .join(' ');
   return '[$ids] (${text.length} chars)';
+}
+
+/// Returns every way [run]'s single `AiStreamMetrics` differs from what the
+/// injected faults imply, or an empty list.
+///
+/// Counts come from the oracle's [ChaosExpectation.tally]; byte counts and
+/// times come from the fake transport, which recorded every chunk it
+/// delivered and the fake time it did so.
+List<String> metricsViolations(ChaosRun run, ChaosExpectation expected) {
+  if (run.metrics.length != 1) {
+    return ['metrics delivered ${run.metrics.length} times, expected once'];
+  }
+  final m = run.metrics.single;
+  final tally = expected.tally;
+  final connections = run.transport.connections;
+  final problems = <String>[];
+  void check(bool holds, String problem) {
+    if (!holds) problems.add('metrics: $problem');
+  }
+
+  final isCompleted = expected.end == ExpectedEnd.completed;
+  check(
+      m.outcome ==
+          (isCompleted ? AiStreamOutcome.completed : AiStreamOutcome.failed),
+      'outcome ${m.outcome.name}, expected ${expected.end.name}');
+  check(
+      isCompleted
+          ? m.failure == null
+          : m.failure != null && failureMatches(m.failure!, expected.end),
+      'failure ${m.failure.runtimeType}, expected ${expected.end.name}');
+  check(m.retryCount == tally.retriedEnds.length,
+      'retryCount ${m.retryCount}, injected ${tally.retriedEnds.length}');
+  for (var i = 0;
+      i < m.retriedFailures.length && i < tally.retriedEnds.length;
+      i++) {
+    check(
+        failureMatches(m.retriedFailures[i], tally.retriedEnds[i]),
+        'retry $i caused by ${m.retriedFailures[i].runtimeType}, injected '
+        '${tally.retriedEnds[i].name}');
+  }
+  check(m.textDeltaCount == tally.textDeltas,
+      'textDeltaCount ${m.textDeltaCount}, expected ${tally.textDeltas}');
+  check(
+      m.replayedFramesSkipped == tally.replaysSkipped,
+      'replayedFramesSkipped ${m.replayedFramesSkipped}, '
+      'expected ${tally.replaysSkipped}');
+  check(
+      m.framesAppliedAfterReconnect == tally.framesAppliedAfterReconnect,
+      'framesAppliedAfterReconnect ${m.framesAppliedAfterReconnect}, '
+      'expected ${tally.framesAppliedAfterReconnect}');
+
+  final bytes = connections.fold<int>(0, (sum, c) => sum + c.bytesDelivered);
+  final bytesLater =
+      connections.skip(1).fold<int>(0, (sum, c) => sum + c.bytesDelivered);
+  check(m.bytesReceived == bytes,
+      'bytesReceived ${m.bytesReceived}, delivered $bytes');
+  check(m.bytesAfterReconnect == bytesLater,
+      'bytesAfterReconnect ${m.bytesAfterReconnect}, delivered $bytesLater');
+
+  final arrivals = [
+    for (final a in tally.tokenArrivals)
+      connections[a.attempt]
+          .deliveries
+          .firstWhere((d) => d.endOffset >= a.endOffset)
+          .at,
+  ];
+  check(
+      m.timeToFirstToken == (arrivals.isEmpty ? null : arrivals.first),
+      'timeToFirstToken ${m.timeToFirstToken}, first token arrived '
+      '${arrivals.isEmpty ? null : arrivals.first}');
+  if (arrivals.length >= 2) {
+    var maxGap = Duration.zero;
+    for (var i = 1; i < arrivals.length; i++) {
+      final gap = arrivals[i] - arrivals[i - 1];
+      if (gap > maxGap) maxGap = gap;
+    }
+    final meanMicros = (arrivals.last - arrivals.first).inMicroseconds ~/
+        (arrivals.length - 1);
+    check(
+        m.maxTokenGap == maxGap,
+        'maxTokenGap ${m.maxTokenGap}, '
+        'actual $maxGap');
+    check(m.meanTokenGap == Duration(microseconds: meanMicros),
+        'meanTokenGap ${m.meanTokenGap}, actual ${meanMicros}us');
+  } else {
+    check(m.maxTokenGap == null && m.meanTokenGap == null,
+        'gaps reported with fewer than two tokens');
+  }
+  if (isCompleted) {
+    // Ground truth from the transport: the stream ends the moment the last
+    // byte, which carries the completion event, is delivered.
+    final lastByteAt = connections.last.deliveries.last.at;
+    check(
+        m.totalDuration == lastByteAt,
+        'totalDuration ${m.totalDuration}, last byte delivered at '
+        '$lastByteAt');
+  } else {
+    // A failure ends at a timeout or backoff decision inside the client, for
+    // which the transport has no record; compare with when the terminal
+    // state reached the listener.
+    check(
+        m.totalDuration == run.stateTimes.last,
+        'totalDuration ${m.totalDuration}, terminal state at '
+        '${run.stateTimes.last}');
+  }
+
+  final usage = run.states.last.snapshot.usage;
+  check(
+      m.usage?.inputTokens == usage?.inputTokens &&
+          m.usage?.outputTokens == usage?.outputTokens,
+      'usage ${m.usage}, stream reported $usage');
+  if (isCompleted) {
+    // What the scripted server put in message_start and message_delta.
+    check(
+        m.usage?.inputTokens == 12 &&
+            m.usage?.outputTokens == run.plan.tokenCount,
+        'usage ${m.usage}, server sent input 12 and output '
+        '${run.plan.tokenCount}');
+  }
+  return problems;
 }

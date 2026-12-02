@@ -10,7 +10,7 @@ jobs:
         with:
           node-version: '22'
       - run: dart pub get
-      - run: dart format --output=none --set-exit-if-changed lib test example
+      - run: dart format --output=none --set-exit-if-changed lib test example benchmark
       - run: dart analyze --fatal-infos
       # Random order catches state leaking between tests; the seed is printed.
       - run: dart test --test-randomize-ordering-seed random
@@ -18,6 +18,10 @@ jobs:
       # fault profiles. A failure prints a CHAOS_SEED that reproduces it.
       - name: Bad-network harness, Tier A, 1000 seeds per profile and mode
         run: dart test test/chaos_tier_a_test.dart
+        env:
+          CHAOS_SEEDS: '1000'
+      - name: Metrics checked against injected faults, 1000 seeds per profile and mode
+        run: dart test test/chaos_metrics_test.dart
         env:
           CHAOS_SEEDS: '1000'
       - name: Bad-network harness, Tier B (real socket), 50 seeds per profile and mode

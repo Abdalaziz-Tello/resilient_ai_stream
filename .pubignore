@@ -1,0 +1,10 @@
+# pub uses this file instead of .gitignore, so it repeats .gitignore's rules.
+.env
+.env.*
+.dart_tool/
+pubspec.lock
+.DS_Store
+# Repo-only tooling, not part of the published package.
+tool/
+# A draft issue for the WHATWG tracker; kept in the repository only.
+doc/whatwg-sse-stray-cr-note.md
