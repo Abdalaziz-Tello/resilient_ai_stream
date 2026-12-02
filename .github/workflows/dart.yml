@@ -10,7 +10,7 @@ jobs:
         with:
           node-version: '22'
       - run: dart pub get
-      - run: dart format --output=none --set-exit-if-changed lib test example
+      - run: dart format --output=none --set-exit-if-changed lib test example benchmark
       - run: dart analyze --fatal-infos
       # Random order catches state leaking between tests; the seed is printed.
       - run: dart test --test-randomize-ordering-seed random

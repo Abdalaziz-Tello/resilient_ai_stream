@@ -2,7 +2,7 @@ name: resilient_ai_stream
 description: >-
   UTF-8 safe SSE streaming for Claude, OpenAI and custom RAG backends: sealed
   UI states, tool calls, partial-JSON previews, usage and explicit recovery.
-version: 2.1.0
+version: 2.2.0
 
 repository: https://github.com/Abdalaziz-Tello/resilient_ai_stream
 issue_tracker: https://github.com/Abdalaziz-Tello/resilient_ai_stream/issues

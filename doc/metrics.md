@@ -15,10 +15,31 @@ final client = ResilientAiStreamClient(
 );
 ```
 
-`onMetrics` is called exactly once per `stream()` call, when it ends, before
-the state stream closes. That includes a stream the caller cancels. If the
-callback throws, the error goes to the current zone and the stream is not
-affected.
+`onMetrics` is called exactly once for every stream that is listened to,
+after the stream has ended and its state stream has closed. That includes a
+stream the caller cancels and a client disposed mid-stream. A stream that is
+never listened to never starts, so it is not measured.
+
+If the callback throws, the stream has already closed and is not affected.
+The error is reported to the current zone as an uncaught error. In a Flutter
+app that reaches your global error handler; in a plain Dart program with no
+error handler it ends the program, as any uncaught error does.
+
+**Outcomes:**
+
+- `completed`: the provider's completion event arrived, or, with
+  `allowCompletionOnEof: true`, the response ended.
+- `failed`: the stream ended in `AiStreamFailed`, including calling
+  `stream()` on a client that was already disposed.
+- `cancelled`: the caller cancelled, or the client was disposed while the
+  stream was running.
+- `errored`: an error from caller-supplied code, such as a throwing
+  `RetryPolicy`, was delivered on the state stream.
+
+`AiStreamOutcome` may gain values in a minor release, so a `switch` on it
+should have a `default` branch. Every `AiStreamMetrics` constructor parameter
+except `outcome` is optional, so fields can be added without breaking code
+that builds one in tests.
 
 ## What is measured
 
@@ -26,14 +47,14 @@ affected.
 | --- | --- |
 | `outcome` | `completed`, `failed`, `cancelled`, or `errored` (an error from caller-supplied code was delivered on the stream) |
 | `failure` | The terminal `AiStreamFailure` when `outcome` is `failed`; `MaxRetriesExceededFailure` when retries ran out |
-| `retriedFailures`, `retryCount` | The failure behind each reconnect, in order, and how many there were |
+| `retriedFailures`, `retryCount` | The failure behind each reconnect, in order, and how many there were. A reconnect counts once its new connection is requested; one cancelled during the backoff does not |
 | `timeToFirstToken` | From the start of the stream to the first text delta |
 | `meanTokenGap`, `maxTokenGap` | Average and longest time between consecutive text deltas |
 | `totalDuration` | From the start of the stream to its end, including waits before reconnecting |
 | `textDeltaCount` | Text delta events applied, across all attempts |
 | `bytesReceived`, `bytesAfterReconnect` | Response bytes received in total, and after the first reconnect |
 | `framesAppliedAfterReconnect` | Events applied after the first reconnect: the progress recovery made |
-| `replayedFramesSkipped` | Events a resuming backend sent again and that were skipped (`resume` only) |
+| `replayedFramesSkipped` | Events skipped because an event with the same ID had already been applied: in practice, events a resuming backend sent again (`resume` only) |
 | `usage` | Token usage exactly as the provider reported it, or `null` |
 
 Definitions that matter when reading the numbers:
@@ -54,25 +75,61 @@ Definitions that matter when reading the numbers:
 
 ## How the numbers are verified
 
-Every metric is checked against the faults the bad-network harness actually
-injected, not against what the engine believes happened:
+The bad-network harness checks the metrics against what it actually injected,
+not against what the engine believes happened. Each check below runs on 1,000
+seeds per fault profile and recovery mode in CI (60 when run locally by
+default). Where a value can only be compared with the engine's own output,
+that is said too.
 
-- **From the fault plan:** the outcome and failure type, the number of
-  reconnects, the failure behind each one, in order, the number of text deltas
-  applied, replayed events skipped, and events applied after a reconnect. The
-  harness's oracle derives each from the injected faults and the bytes the
-  server sent.
-- **From the fake transport's delivery log:** byte counts, and time to first
-  token, the mean and worst gap, and total duration. The transport stamps every
-  chunk with the fake time it was delivered, so each timing is checked to the
-  microsecond.
+**Simulated tier** (fake transport, fake time; `test/chaos_metrics_test.dart`):
 
-This runs for every fault profile and recovery mode, on 1,000 seeds each in
-CI, as well as when retries run out and when the caller cancels mid-stream.
-A separate test runs the repeated-reconnect plans with metrics off and on,
-in every recovery mode, and requires an identical sequence of states at
-identical times. See
-`test/chaos_metrics_test.dart`.
+- **From the oracle,** which derives everything from the injected faults and
+  the bytes the server sent:
+  - the outcome and failure type;
+  - the number of reconnects and the failure behind each one, in order;
+  - text deltas applied;
+  - replayed events skipped;
+  - events applied after a reconnect.
+- **From the fake transport's delivery log,** which stamps every chunk with
+  the fake time it was delivered: bytes received, time to first token, and
+  the mean and worst gap, each to the microsecond. For completed streams,
+  `totalDuration` equals the delivery time of the last byte.
+- **Compared with the engine's own output:** for failed streams,
+  `totalDuration` is compared with the time the terminal state reached the
+  listener, because the failure happens at a timeout or backoff decision
+  inside the client that the transport cannot see. `usage` is compared with
+  the snapshot's; for completed streams it is also checked against the
+  values the server sent.
+- **When retries run out:** the same checks, plus `retryCount` equals the
+  retry budget.
+- **When the caller cancels mid-stream:**
+  - the outcome is `cancelled`;
+  - `totalDuration` ends at the cancel;
+  - `retryCount` equals the reconnects that actually opened a connection;
+  - bytes equal those delivered before the cancel.
+
+  Text deltas and timings are not checked for cancelled runs.
+- **Metrics off versus on:** every profile, mode and seed runs twice, and the
+  full sequence of states must be identical, with the same text, IDs, finish
+  reason, usage and failures at the same times.
+- **Specific paths, one test each:**
+  - completion at end of stream (`allowCompletionOnEof`);
+  - a client that was already disposed;
+  - `errored`;
+  - dispose mid-stream;
+  - a stream that is never listened to;
+  - a reconnect cancelled during its backoff;
+  - delivery after the stream has closed;
+  - a throwing callback.
+
+**Real-socket tier** (`test/chaos_tier_b_test.dart`, 50 seeds in CI):
+
+- The same oracle-derived counts are checked: outcome, reconnects and their
+  causes, text deltas, replays skipped, events after a reconnect, and usage
+  on completion.
+- Bytes must equal what the server wrote, except for a rejected (malformed)
+  stream, which must have read no more than that.
+- Timings are not checked here, because this tier runs in real time.
 
 ## What it costs
 
@@ -83,7 +140,7 @@ macOS 26.6, Dart 3.14.0:
 
 | Build | Metrics off | Metrics on | Difference |
 | --- | --- | --- | --- |
-| AOT (`dart compile exe`), 3 runs | 2,998–3,066 ns per token | 3,036–3,094 ns per token | 0.9–1.3% (28–38 ns per token) |
+| AOT (`dart compile exe`), 5 runs | 2,918–3,066 ns per token | 2,958–3,094 ns per token | 0.9–1.4% (28–42 ns per token) |
 | JIT (`dart run`), 2 runs | 3,257–3,300 ns per token | 3,316–3,364 ns per token | 1.8–1.9% (59–64 ns per token) |
 
 What these numbers do and do not show:

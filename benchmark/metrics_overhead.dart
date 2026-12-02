@@ -3,7 +3,8 @@
 //   dart run benchmark/metrics_overhead.dart                 # JIT
 //   dart compile exe benchmark/metrics_overhead.dart -o /tmp/bench && /tmp/bench
 //
-// For an Android phone, see tool/metrics_benchmark_app/README.md.
+// For an Android phone, see tool/metrics_benchmark_app/README.md in the
+// source repository (not included in the published package).
 //
 // Each run streams the same in-memory Claude-format answer through a real
 // ResilientAiStreamClient (parser, adapter, reducer, default coalescing), so

@@ -1,25 +1,38 @@
-## Unreleased
+## 2.2.0
 
 New:
 
 - **Stream metrics, opt-in.** `ResilientAiStreamClient(onMetrics: ...)` is
-  called once per stream with `AiStreamMetrics`: the outcome and typed
-  failure, the failure behind each reconnect, time to first token, mean and
-  worst gap between text deltas, total duration, bytes and events recovered
-  after a reconnect, and the provider's token usage, passed through
-  untouched. Off by default; with it off, nothing is allocated. Every metric
-  is verified against the faults injected by the bad-network harness.
-  Overhead measured at about 1–2% per token; see `doc/metrics.md`.
-  `metricsClock` makes durations deterministic in tests.
+  called once for every stream that is listened to, after it has closed,
+  with `AiStreamMetrics`:
+  - the outcome and the typed failure;
+  - the failure behind each reconnect;
+  - time to first token, and the mean and worst gap between text deltas;
+  - total duration;
+  - bytes and events recovered after a reconnect;
+  - the provider's token usage, passed through untouched.
+
+  Off by default; with it off, no recorder is created and the byte stream is
+  not wrapped. `metricsClock` makes durations deterministic in tests.
+  Overhead measured at about 1–2% per token on a laptop, not yet on a phone.
+  The bad-network harness checks the counts against the injected faults, and
+  the timings against the fake transport's delivery log; `doc/metrics.md`
+  lists exactly what is checked and what is only compared with the engine's
+  own output.
+- `AiStreamMetrics`, `AiStreamOutcome` and `AiStreamMetricsClock` are
+  exported. Only `outcome` is required when constructing `AiStreamMetrics`,
+  so later fields will not break code that builds one. `AiStreamOutcome` may
+  gain values in a minor release.
 
 Documentation:
 
-- The README now publishes the bad-network results: each fault profile, what
-  is injected, and whether the invariant held on a simulated transport and on
-  a real socket, with what is simulated and what is not proven.
+- The README publishes the bad-network results: each fault profile, what is
+  injected, which recovery modes and seed counts it runs with on a simulated
+  transport and on a real socket, what "held" means, and what is not proven.
 - The stray carriage return case study is reframed as what it is: a property
   of the SSE protocol that every conformant client shares, verified in
-  Chrome, Node and two Python clients.
+  Chrome, Node and two Python clients. It also explains why skipping empty
+  messages hides the loss.
 
 ## 2.1.0
 
