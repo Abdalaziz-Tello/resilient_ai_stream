@@ -4,6 +4,7 @@ import '../../domain/contracts/ai_stream_adapter.dart';
 import '../../domain/entities/ai_stream_usage.dart';
 import '../../domain/events/ai_stream_event.dart';
 import '../../domain/failures/ai_stream_failure.dart';
+import 'malformed_json_event.dart';
 
 /// Strategy Adapter for OpenAI Chat Completions-style SSE streams (OpenAI,
 /// Azure OpenAI, DeepSeek, Groq, vLLM, ...).
@@ -26,14 +27,15 @@ final class OpenAiSseAdapter implements AiStreamAdapter {
       return [MessageCompletedEvent(eventId: frame.id)];
     }
 
-    final Map<String, dynamic> payload;
+    final Object? decoded;
     try {
-      final decoded = jsonDecode(dataStr);
-      if (decoded is! Map<String, dynamic>) return const [];
-      payload = decoded;
-    } catch (_) {
+      decoded = jsonDecode(dataStr);
+    } on FormatException catch (e, st) {
+      rejectMalformedJsonObject(dataStr, e, st);
       return const [];
     }
+    if (decoded is! Map<String, dynamic>) return const [];
+    final payload = decoded;
 
     final id = frame.id;
     final error = payload['error'];

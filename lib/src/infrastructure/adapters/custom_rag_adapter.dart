@@ -3,6 +3,7 @@ import '../../core/parser/raw_sse_event.dart';
 import '../../domain/contracts/ai_stream_adapter.dart';
 import '../../domain/entities/knowledge_citation.dart';
 import '../../domain/events/ai_stream_event.dart';
+import 'malformed_json_event.dart';
 
 /// Strategy Adapter for Custom Knowledge Base / RAG Backend JSON envelopes.
 /// Supports customizable JSON keys for text chunks, citations, and search status.
@@ -30,15 +31,16 @@ final class CustomRagAdapter implements AiStreamAdapter {
       return [MessageCompletedEvent(eventId: frame.id)];
     }
 
-    final Map<String, dynamic> payload;
+    final Object? decoded;
     try {
-      final decoded = jsonDecode(dataStr);
-      if (decoded is! Map<String, dynamic>) return const [];
-      payload = decoded;
-    } catch (_) {
-      // If the custom server streams plain unquoted text lines in `data:`
+      decoded = jsonDecode(dataStr);
+    } on FormatException catch (e, st) {
+      rejectMalformedJsonObject(dataStr, e, st);
+      // Not JSON: the custom server streams plain text lines in `data:`.
       return [TextDeltaEvent(textDelta: frame.data, eventId: frame.id)];
     }
+    if (decoded is! Map<String, dynamic>) return const [];
+    final payload = decoded;
 
     // Ignore frames that clearly belong to standard Claude SSE events
     final eventType = payload['type']?.toString();

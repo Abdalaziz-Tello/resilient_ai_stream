@@ -51,7 +51,15 @@ partial answer from the failed attempt.
    `[DONE]` and Responses `response.completed`/`response.incomplete`, and
    `done: true` or `is_final: true` for custom backends.
    *Implemented in* `ResilientAiStreamClient.stream`.
-5. **The terminal `AiStreamFailed` state carries the snapshot of everything
+5. **A malformed event fails the stream visibly.** An event whose data starts
+   with `{` but is not valid JSON, for example two events with no blank line
+   between them or a line cut by a stray carriage return, is reported as
+   `ProtocolParseStreamFailure`. It is never skipped silently, and never shown
+   as answer text. The default retry policy does not retry it.
+   *Implemented in* `rejectMalformedJsonObject`
+   (`lib/src/infrastructure/adapters/malformed_json_event.dart`), called by all
+   four adapters.
+6. **The terminal `AiStreamFailed` state carries the snapshot of everything
    applied before the failure:** text, thinking, tool calls, citations and
    usage. Its `failure` is one of the typed `AiStreamFailure` classes.
 
@@ -75,13 +83,9 @@ reported differently:
 - **Plain-text custom backends cannot send a chunk that is itself valid JSON.**
   `CustomRagAdapter` reads a JSON object as an envelope, so a plain-text chunk
   such as `{"a": 1}` or `[1, 2]` is treated as an envelope with no text and is
-  not shown. Send text inside a JSON envelope (`{"text": "..."}`) if your
-  answers can contain JSON.
-- **Known gap, being fixed for the next release:** an event whose JSON is
-  malformed (for example two events with no blank line between them, or a
-  stray carriage return inside a line) is currently skipped by the Claude and
-  OpenAI adapters, or shown as raw text by `CustomRagAdapter`, and the stream
-  can still end as completed. This page will be updated when the fix ships.
+  not shown, and a plain-text chunk that starts with `{` but is not valid JSON
+  fails the stream as malformed (point 5). Send text inside a JSON envelope
+  (`{"text": "..."}`) if your answers can contain JSON.
 
 ## (a) Resume
 

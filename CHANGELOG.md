@@ -1,3 +1,21 @@
+## Unreleased
+
+Fixed:
+
+- **A malformed event no longer disappears silently.** An SSE event whose data
+  starts with `{` but is not valid JSON (for example two events with no blank
+  line between them, or a line cut by a stray carriage return) used to be
+  skipped by the Claude and OpenAI adapters, or shown as raw JSON in the answer
+  by `CustomRagAdapter`, and the stream could still end as completed. It now
+  fails the stream with `ProtocolParseStreamFailure`, keeping everything
+  received before it. The default retry policy does not retry it.
+
+Behaviour change:
+
+- A plain-text custom backend whose chunk starts with `{` but is not valid
+  JSON now fails as malformed instead of showing the chunk as text. Send text
+  that can contain JSON inside a JSON envelope (`{"text": "..."}`).
+
 ## 2.0.0
 
 New:
