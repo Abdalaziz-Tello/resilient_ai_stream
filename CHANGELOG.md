@@ -8,6 +8,28 @@ was missing. 2.1.0 reports these streams as `AiStreamFailed` with a
 `ProtocolParseStreamFailure` and keeps everything received before the
 corruption. See `doc/case-study-stray-carriage-return.md`.
 
+Migrating from 2.0.0:
+
+Three inputs that 2.0.0 accepted silently now stop the stream with an
+`AiStreamFailed` state (`ProtocolParseStreamFailure`). Check these before
+upgrading:
+
+- **Your backend mixes line endings.** If it ends some lines with a lone CR
+  and others with LF or CRLF, every stream that mixes them now fails where
+  2.0.0 silently continued. Make the backend use one convention, or normalise
+  line endings to LF in a custom `AiStreamTransport`.
+- **Your plain-text backend sends a chunk that starts with `{` but is not
+  valid JSON.** 2.0.0 showed it as text; 2.1.0 fails the stream. Send such
+  text inside a JSON envelope (`{"text": "..."}`).
+- **Your backend sends an event whose JSON is malformed.** 2.0.0 skipped it,
+  or showed raw JSON; 2.1.0 fails the stream, keeping the text received
+  before it.
+
+One more change in error delivery: if your own `RetryPolicy` or transport
+throws something other than an `AiStreamFailure`, that error now arrives on
+the state stream (an `await for` loop rethrows it) instead of only in the
+zone.
+
 Fixed:
 
 - **A stray carriage return could drop a whole event.** In a stream that uses
