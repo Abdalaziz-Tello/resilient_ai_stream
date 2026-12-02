@@ -60,7 +60,9 @@ partial answer from the failed attempt.
      (`lib/src/infrastructure/adapters/malformed_json_event.dart`), called by
      all four adapters.
    - A stream may use LF, CRLF or CR line endings, but not a mix. A lone
-     carriage return in a stream that uses line feeds is malformed. Without
+     carriage return in a stream that uses line feeds is malformed. This is a
+     deliberate deviation from the SSE specification; see
+     [limitations](limitations.md). Without
      this rule a stray CR inside the `data` field name would split the line
      into unknown fields, and the event would disappear without any error.
      A CR at the very end of the stream is not judged, because a connection

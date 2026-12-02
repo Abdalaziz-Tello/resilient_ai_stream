@@ -10,12 +10,25 @@ import 'raw_sse_event.dart';
 /// failure). A stream that merely *ends* in the middle of a multi-byte
 /// character was cut off, so it is reported as a [NetworkStreamFailure].
 ///
-/// LF, CRLF and CR line endings are all accepted, but not mixed: once a stream
-/// has used one convention, a line ending of the other kind is reported as a
-/// [ProtocolParseStreamFailure]. The SSE specification allows mixing, but no
-/// real server does it, and a stray carriage return in an LF stream otherwise
-/// splits a line silently: inside the `data` field name it turns the event
-/// into unknown fields, and the event disappears without any error.
+/// **Known deviation from the SSE specification: mixed line endings are
+/// rejected.** LF, CRLF and CR line endings are each accepted, but once a
+/// stream has used a lone CR, an LF-based ending is reported as a
+/// [ProtocolParseStreamFailure], and the reverse. The specification allows
+/// mixing them.
+///
+/// The reason is data integrity. A stray carriage return in an LF stream is,
+/// by the specification, a legal line ending, so a conforming parser splits
+/// the line: inside or just after the `data` field name, the event becomes
+/// unknown fields or empty data and is dropped with no error, while the stream
+/// still completes. A stray CR and an intended one are the same byte, so no
+/// parser can both conform and keep that event. We know of no AI provider
+/// that mixes line endings, so we expect rejecting the mix to cost conforming
+/// streams nothing in practice.
+///
+/// A CR that is the last character of the stream is not judged, because a
+/// connection cut between the CR and LF of a CRLF is an interruption. If your
+/// own server deliberately mixes line endings, normalise them in a custom
+/// transport. See `doc/limitations.md`.
 final class Utf8SseTransformer
     extends StreamTransformerBase<List<int>, RawSseEvent> {
   /// NDJSON is an explicit extension, disabled for strict SSE streams.
