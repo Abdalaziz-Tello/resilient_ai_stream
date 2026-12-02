@@ -51,14 +51,21 @@ partial answer from the failed attempt.
    `[DONE]` and Responses `response.completed`/`response.incomplete`, and
    `done: true` or `is_final: true` for custom backends.
    *Implemented in* `ResilientAiStreamClient.stream`.
-5. **A malformed event fails the stream visibly.** An event whose data starts
-   with `{` but is not valid JSON, for example two events with no blank line
-   between them or a line cut by a stray carriage return, is reported as
-   `ProtocolParseStreamFailure`. It is never skipped silently, and never shown
-   as answer text. The default retry policy does not retry it.
-   *Implemented in* `rejectMalformedJsonObject`
-   (`lib/src/infrastructure/adapters/malformed_json_event.dart`), called by all
-   four adapters.
+5. **A malformed event fails the stream visibly.** It is reported as
+   `ProtocolParseStreamFailure`, never skipped silently and never shown as
+   answer text. The default retry policy does not retry it. Two rules apply:
+   - An event whose data starts with `{` but is not valid JSON, for example
+     two events with no blank line between them, is malformed.
+     *Implemented in* `rejectMalformedJsonObject`
+     (`lib/src/infrastructure/adapters/malformed_json_event.dart`), called by
+     all four adapters.
+   - A stream may use LF, CRLF or CR line endings, but not a mix. A lone
+     carriage return in a stream that uses line feeds is malformed. Without
+     this rule a stray CR inside the `data` field name would split the line
+     into unknown fields, and the event would disappear without any error.
+     A CR at the very end of the stream is not judged, because a connection
+     cut between the CR and LF of a CRLF is an interruption.
+     *Implemented in* `Utf8SseTransformer`.
 6. **The terminal `AiStreamFailed` state carries the snapshot of everything
    applied before the failure:** text, thinking, tool calls, citations and
    usage. Its `failure` is one of the typed `AiStreamFailure` classes.

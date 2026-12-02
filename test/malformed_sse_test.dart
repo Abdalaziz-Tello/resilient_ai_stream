@@ -108,7 +108,8 @@ void _expectPreservedFailure(List<AiStreamState> states, String reason) {
   expect(last, isA<AiStreamFailed>(), reason: reason);
   expect((last as AiStreamFailed).failure, isA<ProtocolParseStreamFailure>(),
       reason: reason);
-  expect(last.failure.message, contains('Malformed JSON'), reason: reason);
+  // Caught by the JSON rule or, for a stray CR, already by the line rule.
+  expect(last.failure.message, startsWith('Malformed'), reason: reason);
   // Exactly the token before the corrupt event: nothing lost, nothing added.
   expect(last.snapshot.text, _tokens.first, reason: reason);
   expect(states.whereType<AiStreamCompleted>(), isEmpty, reason: reason);

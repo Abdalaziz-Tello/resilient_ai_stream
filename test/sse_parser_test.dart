@@ -14,9 +14,13 @@ void main() {
     final events = await parse('data:   hello  \n\n');
     expect(events.single.data, '  hello  ');
   });
-  test('multiline data, CRLF, CR, comments and empty data fields', () async {
-    final events =
-        await parse(': heartbeat\r\ndata: one\r\ndata: two\r\n\r\ndata\r\r');
+  test('multiline data, CRLF, comments and empty data fields', () async {
+    final events = await parse(
+        ': heartbeat\r\ndata: one\r\ndata: two\r\n\r\ndata\r\n\r\n');
+    expect(events.map((e) => e.data), ['one\ntwo', '']);
+  });
+  test('a stream that uses only CR line endings', () async {
+    final events = await parse(': heartbeat\rdata: one\rdata: two\r\rdata\r\r');
     expect(events.map((e) => e.data), ['one\ntwo', '']);
   });
   test('UTF-8 Arabic emoji and BOM survive every byte split', () async {
@@ -65,5 +69,35 @@ void main() {
           .toList(),
       throwsA(isA<FormatException>()),
     );
+  });
+  group('mixed line endings are rejected as corruption', () {
+    const line = 'data: {"text":"مرحبا"}';
+    // Every split point of a data line, including inside the field name,
+    // where a lone CR would otherwise make the event vanish silently.
+    for (var at = 1; at < line.length; at++) {
+      final split = '${line.substring(0, at)}\r${line.substring(at)}';
+      test('lone CR after "${line.substring(0, at)}" in an LF stream',
+          () async {
+        final seen = <RawSseEvent>[];
+        await expectLater(
+          const Utf8SseTransformer()
+              .bind(Stream<List<int>>.fromIterable(
+                  utf8.encode('data: first\n\n$split\n\n').map((b) => [b])))
+              .forEach(seen.add),
+          throwsA(isA<ProtocolParseStreamFailure>()),
+        );
+        expect(seen.map((e) => e.data), ['first']);
+      });
+    }
+    test('a line feed in a stream that uses lone CRs', () async {
+      await expectLater(
+        parse('data: first\r\rdata: second\n\n'),
+        throwsA(isA<ProtocolParseStreamFailure>()),
+      );
+    });
+    test('a cut between the CR and LF of a CRLF is not corruption', () async {
+      final events = await parse('data: a\r\n\r\ndata: b\r');
+      expect(events.map((e) => e.data), ['a']);
+    });
   });
 }

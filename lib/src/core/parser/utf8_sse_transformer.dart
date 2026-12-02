@@ -9,6 +9,13 @@ import 'raw_sse_event.dart';
 /// Invalid UTF-8 inside the stream is a [FormatException] (a protocol
 /// failure). A stream that merely *ends* in the middle of a multi-byte
 /// character was cut off, so it is reported as a [NetworkStreamFailure].
+///
+/// LF, CRLF and CR line endings are all accepted, but not mixed: once a stream
+/// has used one convention, a line ending of the other kind is reported as a
+/// [ProtocolParseStreamFailure]. The SSE specification allows mixing, but no
+/// real server does it, and a stray carriage return in an LF stream otherwise
+/// splits a line silently: inside the `data` field name it turns the event
+/// into unknown fields, and the event disappears without any error.
 final class Utf8SseTransformer
     extends StreamTransformerBase<List<int>, RawSseEvent> {
   /// NDJSON is an explicit extension, disabled for strict SSE streams.
@@ -17,7 +24,7 @@ final class Utf8SseTransformer
 
   @override
   Stream<RawSseEvent> bind(Stream<List<int>> stream) async* {
-    final lines = _decodeUtf8(stream).transform(const LineSplitter());
+    final lines = _splitLines(_decodeUtf8(stream));
     String? currentId;
     String currentEvent = '';
     bool explicitId = false;
@@ -106,3 +113,52 @@ final class _StringCollector implements Sink<String> {
     return Stream.fromIterable(out);
   }
 }
+
+const _lineFeed = 0x0A;
+const _carriageReturn = 0x0D;
+
+/// Splits decoded text into lines on LF, CRLF or CR, rejecting a stream that
+/// mixes lone CR with LF-based endings.
+///
+/// Lines are yielded as soon as they end, so every complete line before a
+/// corruption is still delivered. A CR that is the very last character is not
+/// judged: the connection may have been cut between the CR and LF of a CRLF,
+/// which is an interruption, not corruption.
+Stream<String> _splitLines(Stream<String> chunks) async* {
+  final line = StringBuffer();
+  var isCrPending = false;
+  var usesLineFeed = false;
+  var usesLoneCarriageReturn = false;
+  await for (final chunk in chunks) {
+    for (var i = 0; i < chunk.length; i++) {
+      final unit = chunk.codeUnitAt(i);
+      if (isCrPending) {
+        isCrPending = false;
+        if (unit == _lineFeed) {
+          usesLineFeed = true; // CRLF; the line was yielded at the CR.
+          if (usesLoneCarriageReturn) throw _mixedLineEndings();
+          continue;
+        }
+        usesLoneCarriageReturn = true;
+        if (usesLineFeed) throw _mixedLineEndings();
+      }
+      if (unit == _carriageReturn) {
+        isCrPending = true;
+      } else if (unit == _lineFeed) {
+        usesLineFeed = true;
+        if (usesLoneCarriageReturn) throw _mixedLineEndings();
+      } else {
+        line.writeCharCode(unit);
+        continue;
+      }
+      yield line.toString();
+      line.clear();
+    }
+  }
+}
+
+ProtocolParseStreamFailure _mixedLineEndings() =>
+    const ProtocolParseStreamFailure(
+      message: 'Malformed SSE: a lone carriage return in a stream that uses '
+          'line feeds (or the reverse), which would silently split a line.',
+    );

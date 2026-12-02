@@ -16,8 +16,17 @@ Fixed:
   nothing had happened, and the error reached only the zone. The error is now
   added to the state stream, so an `await for` loop rethrows it.
 
+- **A stray carriage return no longer loses an event.** In a stream that uses
+  line feeds, a lone carriage return near the start of a `data:` line split
+  the line into unknown fields, which the SSE parser ignored, so the event
+  vanished and the stream could still end as completed. Streams that mix lone
+  CR with LF line endings are now rejected with `ProtocolParseStreamFailure`.
+  Found by the bad-network test harness.
+
 Behaviour change:
 
+- A stream that mixes lone CR line endings with LF or CRLF endings now fails
+  as malformed. Streams that consistently use LF, CRLF or CR are unaffected.
 - A plain-text custom backend whose chunk starts with `{` but is not valid
   JSON now fails as malformed instead of showing the chunk as text. Send text
   that can contain JSON inside a JSON envelope (`{"text": "..."}`).
