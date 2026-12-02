@@ -1,3 +1,17 @@
+## Unreleased
+
+New:
+
+- **Stream metrics, opt-in.** `ResilientAiStreamClient(onMetrics: ...)` is
+  called once per stream with `AiStreamMetrics`: the outcome and typed
+  failure, the failure behind each reconnect, time to first token, mean and
+  worst gap between text deltas, total duration, bytes and events recovered
+  after a reconnect, and the provider's token usage, passed through
+  untouched. Off by default; with it off, nothing is allocated. Every metric
+  is verified against the faults injected by the bad-network harness.
+  Overhead measured at about 1–2% per token; see `doc/metrics.md`.
+  `metricsClock` makes durations deterministic in tests.
+
 ## 2.1.0
 
 **Upgrade if you use 2.0.0. Version 2.0.0 could silently drop part of an

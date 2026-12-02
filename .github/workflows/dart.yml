@@ -20,6 +20,10 @@ jobs:
         run: dart test test/chaos_tier_a_test.dart
         env:
           CHAOS_SEEDS: '1000'
+      - name: Metrics checked against injected faults, 1000 seeds per profile and mode
+        run: dart test test/chaos_metrics_test.dart
+        env:
+          CHAOS_SEEDS: '1000'
       - name: Bad-network harness, Tier B (real socket), 50 seeds per profile and mode
         run: dart test test/chaos_tier_b_test.dart
         env:
