@@ -35,6 +35,16 @@ and the Python clients sseclient-py 2.1.0 and httpx-sse 0.4.3, all identical:
 No error event fires, no exception is raised, and the connection stays
 healthy. The stream simply continues with one message missing or blank.
 
+**The careful practice is what hides the damage.** When the event is dropped,
+nothing reaches the application at all. When it arrives empty, one trace
+remains: an application that parses every message as JSON fails on `""`, and
+that failure is visible. But skipping empty messages is an ordinary defensive
+guard in SSE consumers, and an application that writes it turns that visible
+failure into a silent loss. Whether the text is dropped or emptied, the
+careful client ends up showing the user an answer with a hole in it and no
+sign of trouble. `resilient_ai_stream` 2.0.0 was one of them: its adapters
+skipped events with empty data.
+
 ## Why every conformant client does this
 
 The WHATWG HTML Living Standard, section "Parsing an event stream", allows
@@ -88,10 +98,10 @@ We know of no AI provider that mixes line endings. The case needs a server or
 something in between to corrupt the stream.
 
 **Not claimed:** that an application never notices. With an empty-data event,
-an application that parses every message as JSON will fail on `""`, which is
-visible. One that skips empty messages, as many SSE consumers do, loses the
-text silently. When the event is dropped entirely, there is nothing for the
-application to notice at all.
+an application that parses every message as JSON fails on `""`, which is
+visible. Only one that skips empty messages loses the text silently, and that
+guard is common, which is the point above. When the event is dropped
+entirely, there is nothing for the application to notice at all.
 
 ## How we found it
 
@@ -151,9 +161,10 @@ deviate from the specification as well.
 
 - **"Spec-conformant" is not the same as "lossless".** Every client here is
   correct, and the text is still gone.
-- **If you consume SSE, treat an unexpectedly empty message as a symptom, not
-  as noise.** Many clients and applications skip empty data; here it is the
-  only trace a lost message leaves.
+- **If you consume SSE, do not silently skip an unexpectedly empty message.**
+  The defensive guard that skips empty data is what turns this corruption from
+  a visible failure into a silent one. Here an empty message is the only trace
+  a lost message leaves, so treat it as a symptom, not as noise.
 - **Assert the output, not the handling.** A test that checks "an error was
   handled" would never flag a stream that completed normally.
 - **Seed everything, and run enough seeds.** A six-character window in a
