@@ -57,22 +57,28 @@ void main() {
       test('repeatedReconnects with one retry too few / ${mode.name}',
           () async {
         final failures = <String>[];
+        var exhaustingPlans = 0;
         for (final seed in chaosSeeds) {
           final plan =
               ChaosPlan.generate(FaultProfile.repeatedReconnects, seed);
           final budget = plan.retryBudget - 1;
           final expected = predictOutcome(plan, mode, budget);
+          // A fault placed after the last byte lets that attempt complete, so
+          // not every plan runs out of retries; the oracle says which do.
+          if (expected.end == ExpectedEnd.retriesExhausted) exhaustingPlans++;
           final problems = invariantViolations(
               await runChaos(plan, mode, maxRetries: budget), expected);
-          if (expected.end != ExpectedEnd.retriesExhausted) {
-            problems.add('plan does not exhaust retries: ${expected.end}');
-          }
           if (problems.isNotEmpty) {
             failures.add('${_reproduce(plan, mode)}\n  - '
                 '${problems.join('\n  - ')}');
           }
         }
         expect(failures, isEmpty, reason: failures.take(5).join('\n'));
+        if (chaosSeeds.length >= 20) {
+          // Guards against a generator change that makes this test vacuous.
+          expect(exhaustingPlans, greaterThan(chaosSeeds.length * 3 ~/ 4),
+              reason: 'too few plans actually exhaust their retries');
+        }
       });
     }
   });
