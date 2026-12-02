@@ -120,7 +120,11 @@ final class ResilientAiStreamClient {
       if (!cancelled.isCompleted) cancelled.complete();
       final abort = activeAbort;
       if (abort != null && !abort.isCompleted) abort.complete();
-      unawaited(iterator?.cancel());
+      // The caller has stopped listening, so an error that arrives while the
+      // byte stream is being torn down (e.g. the connection dropping at that
+      // moment) belongs to no one. Left unhandled, it would reach the app's
+      // zone as an uncaught error after the user pressed stop.
+      iterator?.cancel().ignore();
       _activeCancels.remove(cancel);
       if (!controller.isClosed) unawaited(controller.close());
     }

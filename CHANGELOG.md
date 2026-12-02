@@ -23,6 +23,11 @@ Fixed:
   CR with LF line endings are now rejected with `ProtocolParseStreamFailure`.
   Found by the bad-network test harness.
 
+- **Cancelling no longer leaks an error to the app.** If the connection
+  failed while a caller was cancelling a stream, the failure escaped as an
+  uncaught error in the app's zone. Errors that arrive after the caller has
+  cancelled are now discarded. Found by the bad-network test harness.
+
 Behaviour change:
 
 - A stream that mixes lone CR line endings with LF or CRLF endings now fails
