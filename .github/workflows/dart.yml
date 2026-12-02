@@ -12,7 +12,18 @@ jobs:
       - run: dart pub get
       - run: dart format --output=none --set-exit-if-changed lib test example
       - run: dart analyze --fatal-infos
-      - run: dart test
+      # Random order catches state leaking between tests; the seed is printed.
+      - run: dart test --test-randomize-ordering-seed random
+      # Contract: no lost, duplicated or reordered token under the published
+      # fault profiles. A failure prints a CHAOS_SEED that reproduces it.
+      - name: Bad-network harness, Tier A, 1000 seeds per profile and mode
+        run: dart test test/chaos_tier_a_test.dart
+        env:
+          CHAOS_SEEDS: '1000'
+      - name: Bad-network harness, Tier B (real socket), 50 seeds per profile and mode
+        run: dart test test/chaos_tier_b_test.dart
+        env:
+          CHAOS_SOCKET_SEEDS: '50'
       - run: dart run example/resilient_ai_stream_example.dart
       - run: dart compile js test/support/web_smoke.dart -o /tmp/web_smoke.js
       - run: node -e 'globalThis.self = globalThis; require("/tmp/web_smoke.js")'
