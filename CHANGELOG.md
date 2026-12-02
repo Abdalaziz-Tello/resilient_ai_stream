@@ -10,6 +10,12 @@ Fixed:
   fails the stream with `ProtocolParseStreamFailure`, keeping everything
   received before it. The default retry policy does not retry it.
 
+- **A bug in caller-supplied code no longer ends the stream silently.** If a
+  custom `RetryPolicy` or transport threw something other than an
+  `AiStreamFailure`, the state stream closed after its last state as if
+  nothing had happened, and the error reached only the zone. The error is now
+  added to the state stream, so an `await for` loop rethrows it.
+
 Behaviour change:
 
 - A plain-text custom backend whose chunk starts with `{` but is not valid

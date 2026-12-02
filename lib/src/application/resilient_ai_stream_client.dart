@@ -456,6 +456,14 @@ final class ResilientAiStreamClient {
       } on AiStreamFailure catch (failure) {
         coalescer.schedule(AiStreamFailed(failure: failure, snapshot: snapshot),
             forceImmediate: true);
+      } on Object catch (error, stackTrace) {
+        // Anything else is a bug, usually in a caller-supplied RetryPolicy or
+        // transport. No AiStreamFailure type describes it, so hand it to the
+        // listener unchanged: without this the stream would end normally
+        // after its last state, and the error would reach only the zone.
+        if (!isCancelled && !controller.isClosed) {
+          controller.addError(error, stackTrace);
+        }
       } finally {
         _activeCancels.remove(cancel);
         coalescer.dispose();

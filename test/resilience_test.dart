@@ -393,6 +393,38 @@ void main() {
     expect(states.last, isA<AiStreamCompleted>());
     expect(states.last.snapshot.text, 'مرحبا بك');
   });
+
+  test('a bug in a custom RetryPolicy reaches the listener, not only the zone',
+      () async {
+    final uncaught = <Object>[];
+    final events = <Object>[];
+    var closed = false;
+    final c = ResilientAiStreamClient(
+      transport: CustomCallbackTransport(
+          onOpenStream: (_) async => bytes(text('partial'))),
+      recovery: StreamRecovery.restart,
+      retryPolicy: const ThrowingRetryPolicy(),
+      uiCoalesceInterval: Duration.zero,
+    );
+    await runZonedGuarded(() async {
+      final done = Completer<void>();
+      c.stream(request).listen(
+            events.add,
+            onError: (Object e) => events.add(e),
+            onDone: () {
+              closed = true;
+              done.complete();
+            },
+          );
+      await done.future;
+    }, (e, _) => uncaught.add(e));
+    await c.dispose();
+    expect(events.last, isA<StateError>());
+    expect(
+        events.whereType<AiStreamStreaming>().single.snapshot.text, 'partial');
+    expect(closed, isTrue);
+    expect(uncaught, isEmpty);
+  });
 }
 
 final class CountingHealer implements JsonHealer {
@@ -405,4 +437,15 @@ final class CountingHealer implements JsonHealer {
     calls++;
     return const DefaultPartialJsonHealer().tryParsePartialObject(value);
   }
+}
+
+final class ThrowingRetryPolicy implements RetryPolicy {
+  const ThrowingRetryPolicy();
+  @override
+  int get maxRetries => 3;
+  @override
+  bool shouldRetry(AiStreamFailure failure, int attempt) =>
+      throw StateError('bug in a custom retry policy');
+  @override
+  Duration delayForAttempt(int attempt) => Duration.zero;
 }
