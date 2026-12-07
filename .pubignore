@@ -8,3 +8,5 @@ pubspec.lock
 tool/
 # A draft issue for the WHATWG tracker; kept in the repository only.
 doc/whatwg-sse-stray-cr-note.md
+# Release process for maintainers; repository only.
+RELEASING.md

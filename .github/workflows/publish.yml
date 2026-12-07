@@ -1,4 +1,7 @@
-# Publishes to pub.dev when a version tag such as v2.0.0 is pushed.
+# Publishes to pub.dev when a version tag such as v2.2.0 is pushed, but only
+# if that version is not on pub.dev yet. Tagging an already-published version,
+# or re-running this workflow, skips the publish and succeeds.
+#
 # Requires automated publishing to be enabled once on pub.dev:
 # package page -> Admin -> Automated publishing -> GitHub Actions,
 # repository Abdalaziz-Tello/resilient_ai_stream, tag pattern v{{version}}.
@@ -8,7 +11,18 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_publish: ${{ steps.check.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        name: Skip versions that are already on pub.dev
+        run: tool/release/check_unpublished.sh "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
   publish:
+    needs: check
+    if: needs.check.outputs.should_publish == 'true'
     permissions:
       id-token: write
     uses: dart-lang/setup-dart/.github/workflows/publish.yml@v1
